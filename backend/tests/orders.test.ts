@@ -92,6 +92,24 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
     }, order)
   })
 
+  await t.test('catalog reports unreserved stock, backorder eligibility, and currency pricing', async () => {
+    for (const [customerEmail, currency, tiesPrice] of [
+      ['amelia.reed@example.com', 'GBP', 0],
+      ['finn.doyle@example.com', 'EUR', null],
+    ] as const) {
+      const response = await app.inject({ method: 'GET', url: '/products', query: { customerEmail } })
+      assert.equal(response.statusCode, 200, response.body)
+      const catalog = response.json()
+      assert.equal(catalog.currency, currency)
+      assert.deepEqual(catalog.products.map((product: {
+        id: number; available_quantity: number; allow_selling_when_out_of_stock: boolean
+      }) => [product.id, product.available_quantity, product.allow_selling_when_out_of_stock]), [
+        [desk, 6, false], [lamp, 0, true], [ties, 0, false],
+      ])
+      assert.equal(catalog.products.find((product: { id: number }) => product.id === ties).price_minor, tiesPrice)
+    }
+  })
+
   await t.test('reserves available units and backorders the remainder without reducing stock', async () => {
     await db.query('UPDATE products SET stock_quantity = 2 WHERE id = $1', [lamp])
     const response = await post([{ productId: lamp, quantity: 5 }], 'WELCOME10', 'finn.doyle@example.com')

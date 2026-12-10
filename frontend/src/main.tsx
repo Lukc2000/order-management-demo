@@ -1,16 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ApiError, customerPath, payOrder, request, requestFullRefund } from './api'
 import type { Catalog, Currency, Order, OrderSummary, PaymentOutcome, Product } from './api'
 import './styles.css'
 
-const demoEmails = ['amelia.reed@example.com', 'finn.doyle@example.com']
+const demoCustomers = [
+  { email: 'amelia.reed@example.com', label: 'Amelia Reed · GBP' },
+  { email: 'finn.doyle@example.com', label: 'Finn Doyle · EUR' },
+]
 const maxQuantity = 2_147_483_647
 const dateTime = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' })
 
 function money(amount: number, currency: Currency) {
   return new Intl.NumberFormat('en-GB', { style: 'currency', currency }).format(amount / 100)
+}
+
+function unitPrice(amount: number | null, currency: Currency) {
+  if (amount === null) return `Unavailable in ${currency}`
+  return amount === 0 ? 'Free' : money(amount, currency)
 }
 
 function statusLabel(status: string) {
@@ -74,38 +82,56 @@ function ProductCard({ product, currency, add, disabled }: {
   disabled: boolean
 }) {
   const [quantity, setQuantity] = useState('1')
+  const { available_quantity: available, allow_selling_when_out_of_stock: backorders } = product
+  const canAdd = product.price_minor !== null && (available > 0 || backorders)
   return (
     <article className="panel product">
       <h3>{product.name}</h3>
-      <p>{product.short_description}</p>
-      <strong>{product.price_minor === null ? `No ${currency} price` : money(product.price_minor, currency)}</strong>
-      {product.price_minor !== null && (
-        <form className="row" onSubmit={(event) => {
-          event.preventDefault()
-          if (validQuantity(quantity)) add(Number(quantity))
-        }}>
-          <Quantity label={`Quantity to add for ${product.name}`} value={quantity}
-            onChange={setQuantity} disabled={disabled} />
-          <button type="submit" disabled={disabled || !validQuantity(quantity)}>Add to cart</button>
-        </form>
-      )}
+      <p className="description">{product.short_description}</p>
+      <strong className="price">{unitPrice(product.price_minor, currency)}</strong>
+      <p className={available > 0 || backorders ? 'available' : 'muted'}>
+        {available > 0 ? `${available} in stock` : backorders ? 'Available to backorder' : 'Out of stock'}
+        {available > 0 && backorders && ' · Backorders accepted'}
+      </p>
+      <form className="row product-actions" onSubmit={(event) => {
+        event.preventDefault()
+        if (canAdd && validQuantity(quantity)) add(Number(quantity))
+      }}>
+        <Quantity label={`Quantity to add for ${product.name}`} value={quantity}
+          onChange={setQuantity} disabled={disabled || !canAdd} />
+        <button type="submit" disabled={disabled || !canAdd || !validQuantity(quantity)}>Add to cart</button>
+      </form>
     </article>
   )
 }
 
 type Cart = Record<number, string>
-type View = { name: 'catalog' } | { name: 'orders' } | { name: 'detail'; id: number; saved?: Order }
+type View = { name: 'catalog' | 'cart' | 'orders' } | { name: 'detail'; id: number; saved?: Order }
 
-function Storefront({ catalog, cart, setCart, busy, error, checkout }: {
+function Storefront({ catalog, cart, setCart, cartView, browse, coupon, setCoupon, busy, error, checkout }: {
   catalog: Catalog
   cart: Cart
   setCart: (cart: Cart) => void
+  cartView: boolean
+  browse: () => void
+  coupon: string
+  setCoupon: (coupon: string) => void
   busy: boolean
   error: string
   checkout: (coupon: string, products: Product[]) => Promise<void>
 }) {
-  const [coupon, setCoupon] = useState('')
+  const [feedback, setFeedback] = useState('')
   const [cartError, setCartError] = useState('')
+
+  useEffect(() => {
+    if (!feedback && !cartError) return
+    const timeout = window.setTimeout(() => {
+      setFeedback('')
+      setCartError('')
+    }, 5000)
+    return () => window.clearTimeout(timeout)
+  }, [feedback, cartError])
+
   const { currency, products } = catalog
   const lines = Object.entries(cart).map(([id, quantity]) => ({
     id: Number(id), quantity, product: products.find((product) => product.id === Number(id)),
@@ -113,66 +139,89 @@ function Storefront({ catalog, cart, setCart, busy, error, checkout }: {
   const canCheckout = lines.length > 0 && lines.every(({ product, quantity }) =>
     product?.price_minor != null && validQuantity(quantity),
   )
+  const subtotal = lines.reduce((sum, { product, quantity }) =>
+    sum + (validQuantity(quantity) ? (product?.price_minor ?? 0) * Number(quantity) : 0), 0)
+
+  function addProduct(product: Product, quantity: number) {
+    const current = cart[product.id]
+    const next = Number(current ?? 0) + quantity
+    setFeedback('')
+    if ((current !== undefined && !validQuantity(current)) || next > maxQuantity) {
+      setCartError(`Adjust the cart quantity for ${product.name} before adding more.`)
+      return
+    }
+    if (!product.allow_selling_when_out_of_stock && next > product.available_quantity) {
+      setCartError(`Only ${product.available_quantity} in stock for ${product.name}.`)
+      return
+    }
+    setCartError('')
+    setCart({ ...cart, [product.id]: String(next) })
+    setFeedback(`Added ${quantity} × ${product.name} · ${next} in cart`)
+  }
 
   return (
-    <div className="storefront">
-      <section>
-        <h2>Catalog</h2>
-        <p>Prices in {currency}, excluding VAT.</p>
-        {products.length === 0 && <p>No products are available.</p>}
+    <div className={cartView ? 'storefront cart-view' : 'storefront catalog-view'}>
+      <section hidden={cartView} aria-labelledby="catalog-heading">
+        <h1 id="catalog-heading">Catalog</h1>
+        <p className="muted">Prices in {currency}, before VAT</p>
+        <div className="feedback">
+          <div role="status">{feedback}</div>
+          {cartError && <p role="alert" className="error">{cartError}</p>}
+        </div>
+        {products.length === 0 && <p className="panel">No products are available.</p>}
         <div className="products">
           {products.map((product) => <ProductCard key={product.id} product={product}
-            currency={currency} disabled={busy} add={(quantity) => {
-              const current = cart[product.id]
-              if (current !== undefined && !validQuantity(current)) {
-                setCartError(`Enter a valid cart quantity for ${product.name} before adding more.`)
-                return
-              }
-              const next = Number(current ?? 0) + quantity
-              if (next > maxQuantity) {
-                setCartError(`Reduce the quantity of ${product.name} before adding more.`)
-                return
-              }
-              setCartError('')
-              setCart({ ...cart, [product.id]: String(next) })
-            }} />)}
+            currency={currency} disabled={busy} add={(quantity) => addProduct(product, quantity)} />)}
         </div>
       </section>
-      <section className="panel cart">
-        <h2>Cart</h2>
-        {lines.length === 0 ? <p>Your cart is empty.</p> : (
+      <section className="panel cart" aria-labelledby="cart-heading">
+        {cartView ? <h1 id="cart-heading" tabIndex={-1}>Cart</h1> : <h2 id="cart-heading" tabIndex={-1}>Cart</h2>}
+        {lines.length === 0 ? <>
+          <p className="muted">Your cart is empty.</p>
+          {cartView && <button className="secondary" onClick={browse}>Browse catalog</button>}
+        </> : (
           <form onSubmit={(event) => {
             event.preventDefault()
             if (canCheckout) void checkout(coupon, products)
           }}>
-            <ul className="lines">
+            <ul className="lines cart-lines">
               {lines.map(({ id, quantity, product }) => {
                 const name = product?.name ?? `Product #${id}`
                 return <li key={id}>
-                  <strong>{name}</strong>
+                  <div className="item-heading">
+                    <strong>{name}</strong>
+                    {product?.price_minor != null && <span>{unitPrice(product.price_minor, currency)} each</span>}
+                  </div>
                   {product?.price_minor == null && <p>Unavailable in {currency}. Remove this item to check out.</p>}
                   <div className="row">
                     <Quantity label={`Cart quantity for ${name}`} value={quantity} disabled={busy}
                       onChange={(value) => { setCartError(''); setCart({ ...cart, [id]: value }) }} />
-                    <button type="button" className="secondary" disabled={busy}
-                      aria-label={`Remove ${name}`} onClick={() => {
+                    <button type="button" className="text-button" disabled={busy}
+                      aria-label={`Remove ${name}`} onClick={(event) => {
+                        const nextFocus = event.currentTarget.closest('li')?.nextElementSibling?.querySelector('input')
+                          ?? event.currentTarget.closest('li')?.previousElementSibling?.querySelector('input')
                         const next = { ...cart }
                         delete next[id]
                         setCartError('')
+                        setFeedback('')
                         setCart(next)
+                        if (nextFocus) nextFocus.focus()
+                        else document.getElementById('cart-heading')?.focus()
                       }}>Remove</button>
                   </div>
                 </li>
               })}
             </ul>
-            <label htmlFor="coupon">Coupon code (optional)</label>
+            <div className="item-heading subtotal">
+              <strong>Subtotal</strong><strong>{canCheckout ? money(subtotal, currency) : '—'}</strong>
+            </div>
+            <p className="muted subtotal-note">Before discounts and VAT</p>
+            <label htmlFor="coupon">Coupon code <span className="muted">(optional)</span></label>
             <input id="coupon" value={coupon} onChange={(event) => setCoupon(event.target.value)} disabled={busy} />
-            <p>Final prices, discounts, VAT and stock are confirmed at checkout.</p>
+            {error && <p role="alert" className="error">{error}</p>}
             <button type="submit" disabled={busy || !canCheckout}>{busy ? 'Placing order…' : 'Place order'}</button>
           </form>
         )}
-        {cartError && <p role="alert" className="error">{cartError}</p>}
-        {error && <p role="alert" className="error">{error}</p>}
       </section>
     </div>
   )
@@ -183,7 +232,7 @@ const paymentLabels: Record<PaymentOutcome, string> = {
   declined: 'Simulate declined payment',
 }
 
-function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: string }) {
+function OrderDetail({ initialOrder, email, justPlaced }: { initialOrder: Order; email: string; justPlaced?: boolean }) {
   const [order, setOrder] = useState(initialOrder)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -266,104 +315,137 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
   }
 
   return (
-    <section className="panel order">
-      <h2>Order #{order.id}</h2>
-      <dl>
-        <div><dt>Order status</dt><dd>{statusLabel(order.status)}</dd></div>
-        <div><dt>Payment status</dt><dd>{statusLabel(order.payment_status)}</dd></div>
-        <div><dt>Payment deadline</dt><dd><time dateTime={order.payment_deadline}>{dateTime.format(new Date(order.payment_deadline))}</time></dd></div>
-      </dl>
-      {awaitingPayment && !pastDeadline && (
-        <div className="row">
-          {(Object.keys(paymentLabels) as PaymentOutcome[]).map((outcome) => (
-            <button key={outcome} className={outcome === 'declined' ? 'secondary' : undefined}
-              disabled={busy || (pendingOutcome !== null && pendingOutcome !== outcome)}
-              onClick={() => void pay(outcome)}>
-              {pendingOutcome === outcome && !busy ? `Retry: ${paymentLabels[outcome]}` : paymentLabels[outcome]}
-            </button>
-          ))}
-        </div>
-      )}
-      {canRefund && (confirmRefund ? (
-        <div>
-          <p>Refund {money(order.total_minor, currency)} ({currency}) to the original payment?</p>
-          <div className="row">
-            <button disabled={busy} onClick={() => void refund()}>
-              {busy ? 'Processing refund…' : 'Confirm full refund'}
-            </button>
-            <button className="secondary" disabled={busy} onClick={() => {
-              setConfirmRefund(false)
-              setError('')
-            }}>Cancel</button>
-          </div>
-        </div>
-      ) : <button onClick={() => { setConfirmRefund(true); setMessage(''); setError('') }}>
-        Request full refund
-      </button>)}
-      {busy && awaitingPayment && <p role="status">Processing payment…</p>}
-      {message && <p role="status">{message}</p>}
-      {error && <p role="alert" className="error">{error}</p>}
-      {awaitingPayment && pastDeadline && <p>The payment deadline has passed.</p>}
-      <h3>Items</h3>
-      <ul className="lines">
-        {order.items.map((item) => <li key={item.product_id}>
-          <div className="item-heading"><strong>{item.product_name}</strong><strong>{money(item.total_minor, currency)}</strong></div>
-          <p>Quantity {item.quantity} · {money(item.unit_price_minor, currency)} each before VAT</p>
-          <p>
-            {(order.status === 'paid' || order.status === 'refunded') ? `Stock used ${item.consumed_quantity}` : `Reserved ${item.reserved_quantity}`}
-            {' · '}Backordered {item.backordered_quantity}
-          </p>
-          <p>Discount {money(item.discount_minor, currency)} · VAT {money(item.vat_minor, currency)}</p>
-        </li>)}
-      </ul>
-      <dl className="totals">
-        <div><dt>Subtotal</dt><dd>{money(order.subtotal_minor, currency)}</dd></div>
-        <div><dt>Discount{order.coupon_code && ` (${order.coupon_code})`}</dt><dd>{money(order.discount_minor, currency)}</dd></div>
-        <div><dt>VAT ({order.vat_rate}%)</dt><dd>{money(order.vat_minor, currency)}</dd></div>
-        <div><dt>Total</dt><dd>{money(order.total_minor, currency)}</dd></div>
-      </dl>
-      {order.refund && (
-        <section>
-          <h3>Full refund</h3>
+    <section className="order">
+      <header className="order-heading">
+        <h1>Order #{order.id}</h1>
+        <p className="muted"><time dateTime={order.created_at}>{dateTime.format(new Date(order.created_at))}</time></p>
+      </header>
+      <div className="order-grid">
+        <section className="panel payment">
+          <h2>Payment</h2>
+          {justPlaced && awaitingPayment && !pastDeadline && <p>Order placed. Simulate payment to complete it.</p>}
           <dl>
-            <div><dt>Refunded amount</dt><dd>{money(order.refund.amount_minor, order.refund.currency)} ({order.refund.currency})</dd></div>
-            <div><dt>Refund reference</dt><dd>{order.refund.provider_reference}</dd></div>
-            <div><dt>Refunded on</dt><dd><time dateTime={order.refund.created_at}>
-              {dateTime.format(new Date(order.refund.created_at))}
-            </time></dd></div>
+            <div><dt>Order status</dt><dd>{statusLabel(order.status)}</dd></div>
+            <div><dt>Payment status</dt><dd>{statusLabel(order.payment_status)}</dd></div>
+            {awaitingPayment && <div><dt>Payment deadline</dt><dd><time dateTime={order.payment_deadline}>{dateTime.format(new Date(order.payment_deadline))}</time></dd></div>}
+          </dl>
+          {awaitingPayment && !pastDeadline && (
+            <div className="row">
+              {(Object.keys(paymentLabels) as PaymentOutcome[]).map((outcome) => (
+                <button key={outcome} className={outcome === 'declined' ? 'secondary' : undefined}
+                  disabled={busy || (pendingOutcome !== null && pendingOutcome !== outcome)}
+                  onClick={() => void pay(outcome)}>
+                  {pendingOutcome === outcome && !busy ? `Retry: ${paymentLabels[outcome]}` : paymentLabels[outcome]}
+                </button>
+              ))}
+            </div>
+          )}
+          {canRefund && (confirmRefund ? (
+            <div>
+              <p>Refund {money(order.total_minor, currency)} ({currency}) to the original payment?</p>
+              <div className="row">
+                <button disabled={busy} onClick={() => void refund()}>
+                  {busy ? 'Processing refund…' : 'Confirm full refund'}
+                </button>
+                <button className="secondary" disabled={busy} onClick={() => {
+                  setConfirmRefund(false)
+                  setError('')
+                }}>Cancel</button>
+              </div>
+            </div>
+          ) : <button onClick={() => { setConfirmRefund(true); setMessage(''); setError('') }}>
+            Request full refund
+          </button>)}
+          {busy && awaitingPayment && <p role="status">Processing payment…</p>}
+          {message && <p role="status">{message}</p>}
+          {error && <p role="alert" className="error">{error}</p>}
+          {awaitingPayment && pastDeadline && <p>The payment deadline has passed.</p>}
+        </section>
+        <section className="panel order-items">
+          <h2>Items</h2>
+          <ul className="lines">
+            {order.items.map((item) => <li key={item.product_id}>
+              <div className="item-heading"><strong>{item.product_name}</strong><strong aria-label={`Line total including VAT ${money(item.total_minor, currency)}`}>{money(item.total_minor, currency)}</strong></div>
+              <p>Quantity {item.quantity} · {money(item.unit_price_minor, currency)} each before VAT</p>
+              <p>
+                {(order.status === 'paid' || order.status === 'refunded') ? `Stock used ${item.consumed_quantity}` : `Reserved ${item.reserved_quantity}`}
+                {' · '}Backordered {item.backordered_quantity}
+              </p>
+              <p>Discount {money(item.discount_minor, currency)} · VAT {money(item.vat_minor, currency)}</p>
+            </li>)}
+          </ul>
+        </section>
+        <section className="panel order-totals">
+          <h2>Order totals</h2>
+          <dl className="totals">
+            <div><dt>Subtotal</dt><dd>{money(order.subtotal_minor, currency)}</dd></div>
+            <div><dt>Discount{order.coupon_code && ` (${order.coupon_code})`}</dt><dd>{money(order.discount_minor, currency)}</dd></div>
+            <div><dt>VAT ({order.vat_rate}%)</dt><dd>{money(order.vat_minor, currency)}</dd></div>
+            <div><dt>Total</dt><dd>{money(order.total_minor, currency)}</dd></div>
           </dl>
         </section>
-      )}
-      {order.confirmation && (
-        <section>
-          <h3>Confirmation email</h3>
-          <dl>
-            <div><dt>Recipient</dt><dd>{order.confirmation.recipient}</dd></div>
-            <div><dt>Subject</dt><dd>{order.confirmation.subject}</dd></div>
-            <div><dt>Delivered</dt><dd><time dateTime={order.confirmation.delivered_at}>
-              {dateTime.format(new Date(order.confirmation.delivered_at))}
-            </time></dd></div>
-          </dl>
-          <p className="confirmation-body">{order.confirmation.message_body}</p>
-        </section>
-      )}
+        {order.refund && (
+          <section className="panel order-record">
+            <h2>Full refund</h2>
+            <dl>
+              <div><dt>Refunded amount</dt><dd>{money(order.refund.amount_minor, order.refund.currency)} ({order.refund.currency})</dd></div>
+              <div><dt>Refund reference</dt><dd>{order.refund.provider_reference}</dd></div>
+              <div><dt>Refunded on</dt><dd><time dateTime={order.refund.created_at}>
+                {dateTime.format(new Date(order.refund.created_at))}
+              </time></dd></div>
+            </dl>
+          </section>
+        )}
+        {order.confirmation && (
+          <section className="panel order-record">
+            <h2>Confirmation email</h2>
+            <dl>
+              <div><dt>Recipient</dt><dd>{order.confirmation.recipient}</dd></div>
+              <div><dt>Subject</dt><dd>{order.confirmation.subject}</dd></div>
+              <div><dt>Delivered</dt><dd><time dateTime={order.confirmation.delivered_at}>
+                {dateTime.format(new Date(order.confirmation.delivered_at))}
+              </time></dd></div>
+            </dl>
+            <p className="confirmation-body">{order.confirmation.message_body}</p>
+          </section>
+        )}
+      </div>
     </section>
   )
 }
 
 function App() {
-  const [email, setEmail] = useState(demoEmails[0])
-  const [draftEmail, setDraftEmail] = useState(email)
+  const [email, setEmail] = useState(demoCustomers[0].email)
+  const [coupon, setCoupon] = useState('')
   const [view, setView] = useState<View>({ name: 'catalog' })
   const [cart, setCart] = useState<Cart>({})
   const [busy, setBusy] = useState(false)
   const [checkoutError, setCheckoutError] = useState('')
   const submitting = useRef(false)
 
-  function selectCustomer(event: FormEvent) {
-    event.preventDefault()
-    if (submitting.current) return
-    setEmail(draftEmail.trim())
+  const main = useRef<HTMLElement>(null)
+  const focusView = useRef(false)
+  const cartCount = Object.values(cart).reduce((sum, quantity) =>
+    sum + (validQuantity(quantity) ? Number(quantity) : 0), 0)
+
+  useEffect(() => {
+    if (focusView.current) {
+      window.scrollTo(0, 0)
+      main.current?.focus({ preventScroll: true })
+      focusView.current = false
+    }
+  }, [view])
+
+  function navigate(next: View) {
+    focusView.current = true
+    setView(next)
+  }
+
+  function selectCustomer(next: string) {
+    if (submitting.current || next === email) return
+    setEmail(next)
+    setCart({})
+    setCoupon('')
     setCheckoutError('')
     if (view.name === 'detail') setView({ name: 'orders' })
   }
@@ -384,7 +466,8 @@ function App() {
         }),
       })
       setCart({})
-      setView({ name: 'detail', id: order.id, saved: order })
+      setCoupon('')
+      navigate({ name: 'detail', id: order.id, saved: order })
     } catch (error) {
       let message = errorMessage(error)
       if (error instanceof ApiError) {
@@ -408,62 +491,72 @@ function App() {
   }
 
   return (
-    <main>
-      <header><h1>Order Management Demo</h1></header>
-      <section className="panel customer">
-        <form onSubmit={selectCustomer}>
-          <label htmlFor="customer-email">Demo customer email</label>
-          <div className="row">
-            <input id="customer-email" type="email" list="demo-emails" required
-              value={draftEmail} onChange={(event) => setDraftEmail(event.target.value)} disabled={busy} />
-            <datalist id="demo-emails">{demoEmails.map((value) => <option key={value} value={value} />)}</datalist>
-            <button type="submit" disabled={busy}>Use customer</button>
+    <>
+      <header className="site-header">
+        <div className="shell header-content">
+          <div>
+            <div className="brand">Workspace Supply</div>
+            <p className="muted">Local demo storefront</p>
           </div>
-        </form>
-        <p>Viewing {email}. Email selection is for this local demo and provides no authentication.</p>
-      </section>
-      <nav className="row" aria-label="Store views">
-        <button disabled={busy} aria-current={view.name === 'catalog' ? 'page' : undefined}
-          onClick={() => setView({ name: 'catalog' })}>Catalog &amp; cart</button>
-        <button disabled={busy} aria-current={view.name !== 'catalog' ? 'page' : undefined}
-          onClick={() => setView({ name: 'orders' })}>{view.name === 'detail' ? 'Back to orders' : 'Orders'}</button>
-      </nav>
-      {view.name === 'catalog' && (
-        <ReadView<Catalog> key={`catalog-${email}`} path={customerPath('/products', email)} loading="Loading catalog…">
-          {(catalog) => <Storefront catalog={catalog} cart={cart} setCart={(next) => {
-            setCart(next)
-            setCheckoutError('')
-          }} busy={busy} error={checkoutError} checkout={checkout} />}
-        </ReadView>
-      )}
-      {view.name === 'orders' && (
-        <section>
-          <h2>Orders</h2>
-          <ReadView<{ orders: OrderSummary[] }> key={`orders-${email}`}
-            path={customerPath('/orders', email)} loading="Loading orders…">
-            {({ orders }) => orders.length === 0 ? <p>This customer has no orders yet.</p> : (
-              <ul className="lines order-list">
-                {orders.map((order) => <li key={order.id} className="panel">
-                  <div>
-                    <strong>Order #{order.id} · {money(order.total_minor, order.currency)}</strong>
-                    <p>{dateTime.format(new Date(order.created_at))}</p>
-                    <p>{statusLabel(order.status)} · Payment {statusLabel(order.payment_status).toLowerCase()}</p>
-                  </div>
-                  <button onClick={() => setView({ name: 'detail', id: order.id })}
-                    aria-label={`Open order #${order.id}`}>Open order</button>
-                </li>)}
-              </ul>
-            )}
+          <div className="customer">
+            <label htmlFor="customer-email">Demo customer</label>
+            <select id="customer-email" value={email} onChange={(event) => selectCustomer(event.target.value)} disabled={busy}>
+              {demoCustomers.map(({ email, label }) => <option key={email} value={email}>{label}</option>)}
+            </select>
+          </div>
+        </div>
+      </header>
+      <div className="navigation">
+        <nav className="shell row" aria-label="Store views">
+          <button disabled={busy} aria-current={view.name === 'catalog' ? 'page' : undefined}
+            onClick={() => navigate({ name: 'catalog' })}>Catalog</button>
+          <button disabled={busy} aria-current={view.name === 'orders' || view.name === 'detail' ? 'page' : undefined}
+            onClick={() => navigate({ name: 'orders' })}>Orders</button>
+          <button disabled={busy} aria-current={view.name === 'cart' ? 'page' : undefined}
+            onClick={() => navigate({ name: 'cart' })}>Cart <span className="cart-count">{cartCount}</span></button>
+        </nav>
+      </div>
+      <main className="shell" ref={main} tabIndex={-1}>
+        {(view.name === 'catalog' || view.name === 'cart') && (
+          <ReadView<Catalog> key={email} path={customerPath('/products', email)} loading="Loading products…">
+            {(catalog) => <Storefront catalog={catalog} cart={cart} setCart={(next) => {
+              setCart(next)
+              setCheckoutError('')
+            }} cartView={view.name === 'cart'} browse={() => navigate({ name: 'catalog' })}
+              coupon={coupon} setCoupon={(value) => { setCoupon(value); setCheckoutError('') }}
+              busy={busy} error={checkoutError} checkout={checkout} />}
           </ReadView>
-        </section>
-      )}
-      {view.name === 'detail' && (view.saved ? <OrderDetail key={view.id} initialOrder={view.saved} email={email} /> : (
-        <ReadView<Order> key={`order-${email}-${view.id}`}
-          path={customerPath(`/orders/${view.id}`, email)} loading="Loading order…">
-          {(order) => <OrderDetail initialOrder={order} email={email} />}
-        </ReadView>
-      ))}
-    </main>
+        )}
+        {view.name === 'orders' && (
+          <section>
+            <h1>Orders</h1>
+            <ReadView<{ orders: OrderSummary[] }> key={`orders-${email}`}
+              path={customerPath('/orders', email)} loading="Loading orders…">
+              {({ orders }) => orders.length === 0 ? <p className="panel">This customer has no orders yet.</p> : (
+                <ul className="lines order-list">
+                  {orders.map((order) => <li key={order.id} className="panel">
+                    <div>
+                      <strong>Order #{order.id}</strong>
+                      <p className="muted"><time dateTime={order.created_at}>{dateTime.format(new Date(order.created_at))}</time></p>
+                    </div>
+                    <span className="order-status" data-status={order.status}>{statusLabel(order.status)}</span>
+                    <strong className="order-total">{money(order.total_minor, order.currency)}</strong>
+                    <button className="secondary" onClick={() => navigate({ name: 'detail', id: order.id })}
+                      aria-label={`Open order #${order.id}`}>Open order</button>
+                  </li>)}
+                </ul>
+              )}
+            </ReadView>
+          </section>
+        )}
+        {view.name === 'detail' && (view.saved ? <OrderDetail key={view.id} initialOrder={view.saved} email={email} justPlaced /> : (
+          <ReadView<Order> key={`order-${email}-${view.id}`}
+            path={customerPath(`/orders/${view.id}`, email)} loading="Loading order…">
+            {(order) => <OrderDetail initialOrder={order} email={email} />}
+          </ReadView>
+        ))}
+      </main>
+    </>
   )
 }
 

@@ -11,9 +11,16 @@ export async function readCatalog(pool: Pool, customerEmail: string) {
   if (!customer) return undefined
 
   const { rows: products } = await pool.query(`
-    SELECT id, name, short_description,
+    SELECT id, name, short_description, allow_selling_when_out_of_stock,
+      GREATEST(0, stock_quantity - COALESCE(reservations.reserved, 0))::integer AS available_quantity,
       CASE WHEN $1 = 'GBP' THEN price_gbp_minor ELSE price_eur_minor END AS price_minor
-    FROM products ORDER BY id
+    FROM products
+    LEFT JOIN (
+      SELECT product_id, SUM(reserved_quantity) AS reserved
+      FROM order_items WHERE reserved_quantity > 0
+      GROUP BY product_id
+    ) AS reservations ON reservations.product_id = products.id
+    ORDER BY id
   `, [customer.currency])
   return { currency: customer.currency, products }
 }

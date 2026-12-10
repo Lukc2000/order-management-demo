@@ -5,6 +5,8 @@ export type Product = {
   name: string
   short_description: string
   price_minor: number | null
+  available_quantity: number
+  allow_selling_when_out_of_stock: boolean
 }
 
 export type Catalog = { currency: Currency; products: Product[] }
