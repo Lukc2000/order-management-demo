@@ -88,7 +88,7 @@ function ProductCard({ product, currency, add, disabled }: {
     <article className="panel product">
       <h3>{product.name}</h3>
       <p className="description">{product.short_description}</p>
-      <strong className="price">{unitPrice(product.price_minor, currency)}</strong>
+      <strong className={product.price_minor === null ? 'price unavailable' : 'price'}>{unitPrice(product.price_minor, currency)}</strong>
       <p className={available > 0 || backorders ? 'available' : 'muted'}>
         {available > 0 ? `${available} in stock` : backorders ? 'Available to backorder' : 'Out of stock'}
         {available > 0 && backorders && ' · Backorders accepted'}
@@ -212,14 +212,16 @@ function Storefront({ catalog, cart, setCart, cartView, browse, coupon, setCoupo
                 </li>
               })}
             </ul>
-            <div className="item-heading subtotal">
-              <strong>Subtotal</strong><strong>{canCheckout ? money(subtotal, currency) : '—'}</strong>
+            <div className="checkout-summary">
+              <div className="item-heading subtotal">
+                <strong>Subtotal</strong><strong>{canCheckout ? money(subtotal, currency) : '—'}</strong>
+              </div>
+              <p className="muted subtotal-note">Before discounts and VAT</p>
+              <label htmlFor="coupon">Coupon code <span className="muted">(optional)</span></label>
+              <input id="coupon" autoCapitalize="characters" spellCheck={false} value={coupon} onChange={(event) => setCoupon(event.target.value)} disabled={busy} />
+              {error && <p role="alert" className="error">{error}</p>}
+              <button type="submit" disabled={busy || !canCheckout}>{busy ? 'Placing order…' : 'Place order'}</button>
             </div>
-            <p className="muted subtotal-note">Before discounts and VAT</p>
-            <label htmlFor="coupon">Coupon code <span className="muted">(optional)</span></label>
-            <input id="coupon" value={coupon} onChange={(event) => setCoupon(event.target.value)} disabled={busy} />
-            {error && <p role="alert" className="error">{error}</p>}
-            <button type="submit" disabled={busy || !canCheckout}>{busy ? 'Placing order…' : 'Place order'}</button>
           </form>
         )}
       </section>
@@ -326,11 +328,12 @@ function OrderDetail({ initialOrder, email, justPlaced }: { initialOrder: Order;
           {justPlaced && awaitingPayment && !pastDeadline && <p>Order placed. Simulate payment to complete it.</p>}
           <dl>
             <div><dt>Order status</dt><dd>{statusLabel(order.status)}</dd></div>
-            <div><dt>Payment status</dt><dd>{statusLabel(order.payment_status)}</dd></div>
+            <div><dt>Payment status</dt><dd><span className="payment-status" data-status={order.payment_status}>{statusLabel(order.payment_status)}</span></dd></div>
+            <div><dt>Total including VAT</dt><dd className="payment-total">{money(order.total_minor, currency)}</dd></div>
             {awaitingPayment && <div><dt>Payment deadline</dt><dd><time dateTime={order.payment_deadline}>{dateTime.format(new Date(order.payment_deadline))}</time></dd></div>}
           </dl>
           {awaitingPayment && !pastDeadline && (
-            <div className="row">
+            <div className="row payment-actions">
               {(Object.keys(paymentLabels) as PaymentOutcome[]).map((outcome) => (
                 <button key={outcome} className={outcome === 'declined' ? 'secondary' : undefined}
                   disabled={busy || (pendingOutcome !== null && pendingOutcome !== outcome)}
@@ -340,27 +343,24 @@ function OrderDetail({ initialOrder, email, justPlaced }: { initialOrder: Order;
               ))}
             </div>
           )}
-          {canRefund && (confirmRefund ? (
-            <div>
-              <p>Refund {money(order.total_minor, currency)} ({currency}) to the original payment?</p>
-              <div className="row">
-                <button disabled={busy} onClick={() => void refund()}>
-                  {busy ? 'Processing refund…' : 'Confirm full refund'}
-                </button>
-                <button className="secondary" disabled={busy} onClick={() => {
-                  setConfirmRefund(false)
-                  setError('')
-                }}>Cancel</button>
-              </div>
-            </div>
-          ) : <button onClick={() => { setConfirmRefund(true); setMessage(''); setError('') }}>
-            Request full refund
-          </button>)}
           {busy && awaitingPayment && <p role="status">Processing payment…</p>}
           {message && <p role="status">{message}</p>}
-          {error && <p role="alert" className="error">{error}</p>}
+          {!canRefund && error && <p role="alert" className="error">{error}</p>}
           {awaitingPayment && pastDeadline && <p>The payment deadline has passed.</p>}
         </section>
+        {order.confirmation && (
+          <section className="panel order-record">
+            <h2>Confirmation email</h2>
+            <dl>
+              <div><dt>Recipient</dt><dd>{order.confirmation.recipient}</dd></div>
+              <div><dt>Subject</dt><dd>{order.confirmation.subject}</dd></div>
+              <div><dt>Delivered</dt><dd><time dateTime={order.confirmation.delivered_at}>
+                {dateTime.format(new Date(order.confirmation.delivered_at))}
+              </time></dd></div>
+            </dl>
+            <p className="confirmation-body">{order.confirmation.message_body}</p>
+          </section>
+        )}
         <section className="panel order-items">
           <h2>Items</h2>
           <ul className="lines">
@@ -384,6 +384,28 @@ function OrderDetail({ initialOrder, email, justPlaced }: { initialOrder: Order;
             <div><dt>Total</dt><dd>{money(order.total_minor, currency)}</dd></div>
           </dl>
         </section>
+        {canRefund && (
+          <section className="panel order-record refund">
+            <h2>Full refund</h2>
+            {confirmRefund ? (
+              <div>
+                <p>Refund {money(order.total_minor, currency)} ({currency}) to the original payment?</p>
+                <div className="row">
+                  <button disabled={busy} onClick={() => void refund()}>
+                    {busy ? 'Processing refund…' : 'Confirm full refund'}
+                  </button>
+                  <button className="secondary" disabled={busy} onClick={() => {
+                    setConfirmRefund(false)
+                    setError('')
+                  }}>Cancel</button>
+                </div>
+              </div>
+            ) : <button className="secondary refund-action" onClick={() => { setConfirmRefund(true); setMessage(''); setError('') }}>
+              Request full refund
+            </button>}
+            {error && <p role="alert" className="error">{error}</p>}
+          </section>
+        )}
         {order.refund && (
           <section className="panel order-record">
             <h2>Full refund</h2>
@@ -394,19 +416,6 @@ function OrderDetail({ initialOrder, email, justPlaced }: { initialOrder: Order;
                 {dateTime.format(new Date(order.refund.created_at))}
               </time></dd></div>
             </dl>
-          </section>
-        )}
-        {order.confirmation && (
-          <section className="panel order-record">
-            <h2>Confirmation email</h2>
-            <dl>
-              <div><dt>Recipient</dt><dd>{order.confirmation.recipient}</dd></div>
-              <div><dt>Subject</dt><dd>{order.confirmation.subject}</dd></div>
-              <div><dt>Delivered</dt><dd><time dateTime={order.confirmation.delivered_at}>
-                {dateTime.format(new Date(order.confirmation.delivered_at))}
-              </time></dd></div>
-            </dl>
-            <p className="confirmation-body">{order.confirmation.message_body}</p>
           </section>
         )}
       </div>
