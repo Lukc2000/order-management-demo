@@ -162,5 +162,29 @@ and stuck or failed jobs.
 
 ## AI-assisted development
 
-Codex assisted with the final storefront layout and README, and scripted
-browser checks at desktop and mobile widths against an isolated Compose stack.
+I organised the work into small changes that I could review and commit
+separately. I chose a single repository for the application and its local
+Docker setup, defined the stock and coupon rules, and reviewed the
+storefront locally as the checkout flow took shape. I used AI to explore
+implementation options, make code changes within each step, and check
+behaviour that is difficult to verify manually.
+
+For example, I questioned the initial stock proposal and specified what
+should happen when a customer requests five units and only three are in
+stock. If the product allows backorders, the order reserves three units
+and records two for later fulfilment. I also decided that discount codes
+should be reusable across customers and that category restrictions should
+apply at item level.
+
+Two examples of how I used AI, paraphrased from the development sessions:
+
+- “Given those stock rules, how should order creation handle two customers
+  trying to reserve the same last unit? Add a PostgreSQL test that checks
+  the final reservation as well as both API responses.”
+- “Test the exact committed version from a clean clone. Follow the README
+  as written and tell me where the setup breaks.” That check revealed
+  that the worker could start before its tables existed. The final setup
+  instructions apply migrations before starting the full stack.
+
+I kept staging, commits, and pushes under my control so I could review
+the changes at each step.
