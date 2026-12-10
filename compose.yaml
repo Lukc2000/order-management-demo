@@ -5,6 +5,10 @@ services:
       dockerfile: backend/Dockerfile
     environment:
       HOST: "0.0.0.0"
+      DATABASE_URL: "postgresql://demo:demo@postgres:5432/order_management"
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3000:3000"
 
