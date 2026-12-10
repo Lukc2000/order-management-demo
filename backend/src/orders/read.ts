@@ -25,7 +25,27 @@ type SavedOrderSummary = {
   total_minor: number
 }
 
-type SavedOrder = SavedOrderSummary & { payment_deadline: string }
+type SavedOrder = SavedOrderSummary & {
+  payment_deadline: string
+  coupon_code: string | null
+  vat_rate: number
+  subtotal_minor: number
+  discount_minor: number
+  vat_minor: number
+  items: {
+    product_id: number
+    product_name: string
+    quantity: number
+    reserved_quantity: number
+    consumed_quantity: number
+    backordered_quantity: number
+    unit_price_minor: number
+    discount_minor: number
+    vat_minor: number
+    total_minor: number
+  }[]
+  confirmation: { recipient: string; subject: string; message_body: string; delivered_at: string } | null
+}
 
 export async function listOrders(pool: Pool, customerEmail: string) {
   const { rows: [result] } = await pool.query<{ orders: SavedOrderSummary[] }>(`
@@ -53,6 +73,12 @@ export async function readOrder(pool: Pick<Pool, 'query'>, customerEmail: string
       SELECT orders.id, orders.created_at, orders.status, orders.payment_status,
         currency, payment_deadline, coupon_code, vat_rate,
         subtotal_minor, discount_minor, vat_minor, total_minor,
+        (
+          SELECT to_jsonb(confirmation) FROM (
+            SELECT recipient, subject, message_body, delivered_at
+            FROM order_confirmation_jobs WHERE order_id = orders.id AND status = 'delivered'
+          ) AS confirmation
+        ) AS confirmation,
         COALESCE((
           SELECT jsonb_agg(to_jsonb(item) ORDER BY product_id)
           FROM (

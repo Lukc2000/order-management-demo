@@ -279,6 +279,19 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
         <div><dt>VAT ({order.vat_rate}%)</dt><dd>{money(order.vat_minor, currency)}</dd></div>
         <div><dt>Total</dt><dd>{money(order.total_minor, currency)}</dd></div>
       </dl>
+      {order.confirmation && (
+        <section>
+          <h3>Confirmation email</h3>
+          <dl>
+            <div><dt>Recipient</dt><dd>{order.confirmation.recipient}</dd></div>
+            <div><dt>Subject</dt><dd>{order.confirmation.subject}</dd></div>
+            <div><dt>Delivered</dt><dd><time dateTime={order.confirmation.delivered_at}>
+              {dateTime.format(new Date(order.confirmation.delivered_at))}
+            </time></dd></div>
+          </dl>
+          <p className="confirmation-body">{order.confirmation.message_body}</p>
+        </section>
+      )}
     </section>
   )
 }

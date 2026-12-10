@@ -1,4 +1,5 @@
 import type { Pool } from 'pg'
+import { enqueueOrderConfirmation } from '../notifications/confirmation.js'
 import { OrderError } from '../orders/create.js'
 import { readOrder } from '../orders/read.js'
 import { simulatePayment } from './simulator.js'
@@ -83,6 +84,10 @@ export async function attemptPayment(pool: Pool, customerEmail: string, orderId:
     }
 
     const detail = await readOrder(client, customerEmail, orderId)
+    if (!detail) throw new OrderError(404, 'Order not found.')
+    if (!stored && attempt.result === 'succeeded') {
+      await enqueueOrderConfirmation(client, customerEmail, detail)
+    }
     await client.query('COMMIT')
     return { attempt, order: detail }
   } catch (error) {

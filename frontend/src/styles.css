@@ -46,6 +46,7 @@ label { display: block; font-weight: 600; margin-bottom: .35rem; }
 .order dl div { padding: .3rem 0; }
 .order dd { margin: 0; font-weight: 600; }
 .order .totals div:last-child { border-top: 1px solid #d2dfd9; margin-top: .3rem; padding-top: .65rem; font-weight: 700; }
+.confirmation-body { white-space: pre-wrap; }
 .order-list { display: grid; gap: .65rem; max-width: 44rem; }
 .order-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .6rem; }
 

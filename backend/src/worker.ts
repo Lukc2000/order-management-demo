@@ -1,5 +1,6 @@
 import { setTimeout } from 'node:timers/promises'
 import { Pool } from 'pg'
+import { deliverOrderConfirmations } from './notifications/deliver.js'
 import { expireUnpaidOrders } from './orders/expire.js'
 
 const connectionString = process.env.DATABASE_URL
@@ -16,6 +17,8 @@ process.on('SIGTERM', stop)
 
 const pollIntervalMs = 5000
 const expiryBatchSize = 50
+const emailBatchSize = 10
+const failFirstEmailAttempt = process.env.EMAIL_SIMULATOR_FAIL_FIRST_ATTEMPT === '1'
 
 try {
   while (!signal.aborted) {
@@ -24,6 +27,12 @@ try {
       if (expired > 0) console.log(`Expired ${expired} unpaid order(s).`)
     } catch (error) {
       console.error('Order expiry poll failed.', error)
+    }
+
+    try {
+      await deliverOrderConfirmations(pool, emailBatchSize, failFirstEmailAttempt, signal)
+    } catch (error) {
+      console.error('Order confirmation poll failed.', error)
     }
 
     try {

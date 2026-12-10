@@ -19,6 +19,7 @@ export type OrderSummary = {
 }
 
 export type Order = OrderSummary & {
+  confirmation?: { recipient: string; subject: string; message_body: string; delivered_at: string } | null
   payment_deadline: string
   coupon_code: string | null
   vat_rate: number

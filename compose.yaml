@@ -19,6 +19,7 @@ services:
     command: ["node", "backend/dist/worker.js"]
     environment:
       DATABASE_URL: *database_url
+      EMAIL_SIMULATOR_FAIL_FIRST_ATTEMPT: "${EMAIL_SIMULATOR_FAIL_FIRST_ATTEMPT:-0}"
     depends_on: *database_dependency
 
   frontend:
