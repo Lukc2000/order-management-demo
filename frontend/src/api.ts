@@ -1,0 +1,60 @@
+export type Currency = 'GBP' | 'EUR'
+
+export type Product = {
+  id: number
+  name: string
+  short_description: string
+  price_minor: number | null
+}
+
+export type Catalog = { currency: Currency; products: Product[] }
+
+export type OrderSummary = {
+  id: number
+  created_at: string
+  status: string
+  payment_status: string
+  currency: Currency
+  total_minor: number
+}
+
+export type Order = OrderSummary & {
+  payment_deadline: string
+  coupon_code: string | null
+  vat_rate: number
+  subtotal_minor: number
+  discount_minor: number
+  vat_minor: number
+  items: {
+    product_id: number
+    product_name: string
+    quantity: number
+    reserved_quantity: number
+    backordered_quantity: number
+    unit_price_minor: number
+    discount_minor: number
+    vat_minor: number
+    total_minor: number
+  }[]
+}
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public details: { message?: string; productId?: number; availableQuantity?: number },
+  ) {
+    super(details.message ?? 'The request failed. Please try again.')
+  }
+}
+
+export async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(`/api${path}`, options)
+  if (!response.ok) {
+    throw new ApiError(response.status, await response.json().catch(() => ({})))
+  }
+  return response.json()
+}
+
+export function customerPath(path: string, email: string) {
+  return `${path}?${new URLSearchParams({ customerEmail: email })}`
+}

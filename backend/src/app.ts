@@ -1,6 +1,7 @@
 import Fastify from 'fastify'
 import { Pool } from 'pg'
 import { createOrder, maxQuantity, OrderError } from './orders/create.js'
+import { listOrders, readCatalog, readOrder } from './orders/read.js'
 import type { OrderInput } from './orders/create.js'
 
 export function buildApp(connectionString = process.env.DATABASE_URL) {
@@ -13,6 +14,43 @@ export function buildApp(connectionString = process.env.DATABASE_URL) {
   app.addHook('onClose', async () => pool.end())
 
   app.get('/health', async () => ({ status: 'ok' }))
+
+  const customerQuery = {
+    type: 'object',
+    required: ['customerEmail'],
+    properties: { customerEmail: { type: 'string', format: 'email' } },
+  }
+  type CustomerQuery = { customerEmail: string }
+
+  app.get<{ Querystring: CustomerQuery }>('/products', {
+    schema: { querystring: customerQuery },
+  }, async ({ query }, reply) => {
+    const catalog = await readCatalog(pool, query.customerEmail)
+    return catalog ?? reply.code(404).send({ message: 'Customer not found.' })
+  })
+
+  app.get<{ Querystring: CustomerQuery }>('/orders', {
+    schema: { querystring: customerQuery },
+  }, async ({ query }, reply) => {
+    const orders = await listOrders(pool, query.customerEmail)
+    return orders ?? reply.code(404).send({ message: 'Customer not found.' })
+  })
+
+  app.get<{ Querystring: CustomerQuery; Params: { orderId: string } }>('/orders/:orderId', {
+    schema: {
+      querystring: customerQuery,
+      params: {
+        type: 'object',
+        required: ['orderId'],
+        properties: { orderId: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } },
+      },
+    },
+  }, async ({ query, params }, reply) => {
+    const order = Number(params.orderId) <= maxQuantity
+      ? await readOrder(pool, query.customerEmail, params.orderId)
+      : undefined
+    return order ?? reply.code(404).send({ message: 'Order not found.' })
+  })
 
   const positiveInteger = { type: 'integer', minimum: 1, maximum: maxQuantity }
   app.post<{ Body: OrderInput }>('/orders', {

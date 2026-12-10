@@ -1,0 +1,55 @@
+:root {
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #172a27;
+  background: #f3f6f4;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(100% - 2rem, 70rem); margin: 2rem auto; }
+h1, h2, h3 { line-height: 1.2; margin: 0 0 .65rem; }
+h1 { font-size: clamp(1.7rem, 5vw, 2.5rem); }
+p { margin: .4rem 0; overflow-wrap: anywhere; }
+input, button { font: inherit; min-height: 2.75rem; border-radius: .45rem; }
+input { border: 1px solid #728782; padding: .4rem .65rem; color: inherit; width: 100%; }
+input[type="number"] { width: 6rem; }
+button {
+  background: #16594a;
+  color: white;
+  border: 1px solid transparent;
+  padding: .45rem .8rem;
+  cursor: pointer;
+}
+button:disabled { opacity: .6; cursor: default; }
+button:focus-visible, input:focus-visible { outline: 3px solid #af5a1a; outline-offset: 2px; }
+.secondary, nav button { color: #16594a; background: white; border-color: #9eb4ae; }
+nav { margin: 1rem 0 1.4rem; }
+nav button[aria-current] { background: #16594a; color: white; }
+label { display: block; font-weight: 600; margin-bottom: .35rem; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.panel { background: white; border: 1px solid #d2dfd9; border-radius: .8rem; padding: 1rem; }
+.customer input { flex: 1 1 16rem; min-width: 0; }
+.customer form { max-width: 37rem; }
+.storefront { display: grid; grid-template-columns: minmax(0, 2fr) minmax(17rem, 1fr); gap: 1rem; align-items: start; }
+.products { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .75rem; margin-top: 1rem; }
+.product { display: flex; flex-direction: column; gap: .4rem; }
+.product p { flex: 1; }
+.product form { margin-top: .5rem; }
+.lines { list-style: none; margin: 0 0 1rem; padding: 0; }
+.lines li { padding-block: .75rem; }
+.lines li + li { border-top: 1px solid #d2dfd9; }
+.lines .row { margin-top: .4rem; }
+.cart form > button { margin-top: .5rem; }
+.error { color: #962e20; }
+.order { max-width: 44rem; }
+.order dl div, .item-heading { display: flex; justify-content: space-between; gap: .5rem 1rem; flex-wrap: wrap; }
+.order dl div { padding: .3rem 0; }
+.order dd { margin: 0; font-weight: 600; }
+.order .totals div:last-child { border-top: 1px solid #d2dfd9; margin-top: .3rem; padding-top: .65rem; font-weight: 700; }
+.order-list { display: grid; gap: .65rem; max-width: 44rem; }
+.order-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .6rem; }
+
+@media (max-width: 44rem) {
+  main { margin-top: 1rem; }
+  .storefront { grid-template-columns: minmax(0, 1fr); }
+}

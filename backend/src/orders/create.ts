@@ -13,6 +13,7 @@ export type OrderInput = {
 type Customer = { id: number; delivery_country: Country; order_currency: Currency }
 type Product = {
   id: number
+  name: string
   stock_quantity: number
   allow_selling_when_out_of_stock: boolean
   category: string | null
@@ -61,7 +62,7 @@ export async function createOrder(pool: Pool, input: OrderInput) {
     if (!customer) throw new OrderError(404, 'Customer not found.')
 
     const { rows: products } = await client.query<Product>(
-      `SELECT id, stock_quantity, allow_selling_when_out_of_stock, category, price_gbp_minor, price_eur_minor
+      `SELECT id, name, stock_quantity, allow_selling_when_out_of_stock, category, price_gbp_minor, price_eur_minor
        FROM products WHERE id = ANY($1::integer[]) ORDER BY id FOR UPDATE`,
       [productIds],
     )
@@ -117,6 +118,7 @@ export async function createOrder(pool: Pool, input: OrderInput) {
       return {
         ...price,
         product_id: productId,
+        product_name: product.name,
         quantity,
         reserved_quantity: reservedQuantity,
         backordered_quantity: quantity - reservedQuantity,
@@ -155,10 +157,10 @@ export async function createOrder(pool: Pool, input: OrderInput) {
 
     await client.query(`
       INSERT INTO order_items (
-        order_id, product_id, quantity, reserved_quantity, backordered_quantity,
+        order_id, product_id, product_name, quantity, reserved_quantity, backordered_quantity,
         unit_price_minor, discount_percentage, vat_rate, subtotal_minor, discount_minor, vat_minor, total_minor
       )
-      SELECT $1, product_id, quantity, reserved_quantity, backordered_quantity,
+      SELECT $1, product_id, product_name, quantity, reserved_quantity, backordered_quantity,
         unit_price_minor, discount_percentage, vat_rate, subtotal_minor, discount_minor, vat_minor, total_minor
       FROM jsonb_populate_recordset(NULL::order_items, $2)
     `, [order.id, JSON.stringify(items)])

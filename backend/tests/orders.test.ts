@@ -8,7 +8,7 @@ import { buildApp } from '../src/app.js'
 
 const databaseUrl = process.env.TEST_DATABASE_URL
 
-test('order creation in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATABASE_URL to an isolated PostgreSQL database.' }, async (t) => {
+test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATABASE_URL to an isolated PostgreSQL database.' }, async (t) => {
   assert.ok(databaseUrl)
   const schema = `orders_test_${randomUUID().replaceAll('-', '')}`
   const admin = new Pool({ connectionString: databaseUrl })
@@ -29,7 +29,8 @@ test('order creation in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DAT
   })
 
   await admin.query(`CREATE SCHEMA ${schema}`)
-  for (const file of ['migrations/001_initial_schema.sql', 'migrations/002_create_orders.sql', 'seed.sql']) {
+  for (const file of ['migrations/001_initial_schema.sql', 'migrations/002_create_orders.sql',
+    'migrations/003_snapshot_order_item_names.sql', 'seed.sql']) {
     await db.query(await readFile(new URL(`../db/${file}`, import.meta.url), 'utf8'))
   }
   const { rows: products } = await db.query<{ sku: string; id: number }>('SELECT sku, id FROM products')
@@ -43,6 +44,17 @@ test('order creation in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DAT
     customerEmail = 'amelia.reed@example.com',
   ) => app.inject({ method: 'POST', url: '/orders', payload: { customerEmail, items, couponCode } })
 
+  await t.test('returns an empty list for a demo customer without orders', async () => {
+    const response = await app.inject({
+      method: 'GET', url: '/orders', query: { customerEmail: 'amelia.reed@example.com' },
+    })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.deepEqual(response.json(), { orders: [] })
+  })
+
+  let ameliaOrderId: number
+  let finnOrderId: number
+
   await t.test('persists combined items, pricing, statuses, and the payment deadline', async () => {
     const response = await post([
       { productId: desk, quantity: 1 },
@@ -51,6 +63,7 @@ test('order creation in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DAT
     ], 'FURNITURE15')
     assert.equal(response.statusCode, 201, response.body)
     const order = response.json()
+    ameliaOrderId = order.id
     assert.equal(order.status, 'pending_payment')
     assert.equal(order.payment_status, 'pending')
     assert.equal(order.currency, 'GBP')
@@ -80,6 +93,7 @@ test('order creation in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DAT
     const response = await post([{ productId: lamp, quantity: 5 }], 'WELCOME10', 'finn.doyle@example.com')
     assert.equal(response.statusCode, 201, response.body)
     const order = response.json()
+    finnOrderId = order.id
     assert.equal(order.currency, 'EUR')
     assert.equal(order.vat_minor, 4347)
     const { rows: [item] } = await db.query(`
@@ -115,6 +129,58 @@ test('order creation in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DAT
     assert.equal(response.statusCode, 409)
     assert.equal(response.json().availableQuantity, 6)
     assert.deepEqual((await db.query(counts)).rows, before)
+  })
+
+  await t.test('lists and opens only the selected customer’s orders using saved item data', async () => {
+    const read = (path: string, customerEmail = 'amelia.reed@example.com') =>
+      app.inject({ method: 'GET', url: path, query: { customerEmail } })
+    const response = await post([{ productId: desk, quantity: 1 }], 'WELCOME10')
+    assert.equal(response.statusCode, 201, response.body)
+    const created = response.json()
+
+    const list = await read('/orders')
+    assert.equal(list.statusCode, 200, list.body)
+    assert.deepEqual(list.json().orders.map((order: { id: number }) => order.id), [created.id, ameliaOrderId])
+    assert.equal(list.json().orders[0].total_minor, created.total_minor)
+    assert.equal(list.json().orders[0].created_at, created.created_at)
+    const otherOrders = await read('/orders', 'finn.doyle@example.com')
+    assert.equal(otherOrders.statusCode, 200, otherOrders.body)
+    assert.deepEqual(otherOrders.json().orders.map((order: { id: number }) => order.id), [finnOrderId])
+
+    await db.query("UPDATE products SET name = 'Renamed desk', price_gbp_minor = 19900 WHERE id = $1", [desk])
+    const detail = await read(`/orders/${created.id}`)
+    assert.equal(detail.statusCode, 200, detail.body)
+    const order = detail.json()
+    for (const field of ['id', 'status', 'payment_status', 'currency', 'coupon_code', 'vat_rate',
+      'created_at', 'payment_deadline', 'subtotal_minor', 'discount_minor', 'vat_minor', 'total_minor']) {
+      assert.equal(order[field], created[field], field)
+    }
+    assert.deepEqual(order.items, [{
+      product_id: desk,
+      product_name: 'Oak Writing Desk',
+      quantity: 1,
+      reserved_quantity: 1,
+      backordered_quantity: 0,
+      unit_price_minor: 14900,
+      discount_minor: 1490,
+      vat_minor: 2682,
+      total_minor: 16092,
+    }])
+
+    const foreign = await read(`/orders/${created.id}`, 'finn.doyle@example.com')
+    const missing = await read('/orders/2147483647')
+    assert.equal(foreign.statusCode, 404)
+    assert.equal(missing.statusCode, 404)
+    assert.deepEqual(foreign.json(), missing.json())
+    assert.equal((await read('/orders', 'unknown@example.com')).statusCode, 404)
+    assert.equal((await app.inject('/orders')).statusCode, 400)
+    assert.equal((await read('/orders/9999999999')).statusCode, 404)
+
+    const catalog = await read('/products', 'finn.doyle@example.com')
+    assert.equal(catalog.statusCode, 200, catalog.body)
+    assert.equal(catalog.json().currency, 'EUR')
+    assert.equal(catalog.json().products.find((product: { id: number }) => product.id === desk).price_minor, 17500)
+    assert.equal(catalog.json().products.find((product: { id: number }) => product.id === ties).price_minor, null)
   })
 
   await t.test('concurrent orders for the last unit create exactly one reservation', async () => {

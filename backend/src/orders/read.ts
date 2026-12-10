@@ -1,0 +1,75 @@
+import type { Pool } from 'pg'
+import type { Currency } from './pricing.js'
+
+export async function readCatalog(pool: Pool, customerEmail: string) {
+  const { rows: [customer] } = await pool.query<{ currency: Currency }>(
+    'SELECT order_currency AS currency FROM customers WHERE email = $1',
+    [customerEmail],
+  )
+  if (!customer) return undefined
+
+  const { rows: products } = await pool.query(`
+    SELECT id, name, short_description,
+      CASE WHEN $1 = 'GBP' THEN price_gbp_minor ELSE price_eur_minor END AS price_minor
+    FROM products ORDER BY id
+  `, [customer.currency])
+  return { currency: customer.currency, products }
+}
+
+type SavedOrderSummary = {
+  id: number
+  created_at: string
+  status: string
+  payment_status: string
+  currency: Currency
+  total_minor: number
+}
+
+type SavedOrder = SavedOrderSummary & { payment_deadline: string }
+
+export async function listOrders(pool: Pool, customerEmail: string) {
+  const { rows: [result] } = await pool.query<{ orders: SavedOrderSummary[] }>(`
+    SELECT COALESCE((
+      SELECT jsonb_agg(to_jsonb(summary) ORDER BY created_at DESC, id DESC)
+      FROM (
+        SELECT id, created_at, status, payment_status, currency, total_minor
+        FROM orders WHERE customer_id = customers.id
+      ) AS summary
+    ), '[]'::jsonb) AS orders
+    FROM customers WHERE email = $1
+  `, [customerEmail])
+  if (!result) return undefined
+  return {
+    orders: result.orders.map((order) => ({
+      ...order,
+      created_at: new Date(order.created_at).toISOString(),
+    })),
+  }
+}
+
+export async function readOrder(pool: Pool, customerEmail: string, orderId: string) {
+  const { rows: [result] } = await pool.query<{ order: SavedOrder }>(`
+    SELECT to_jsonb(saved_order) AS order FROM (
+      SELECT orders.id, orders.created_at, orders.status, orders.payment_status,
+        currency, payment_deadline, coupon_code, vat_rate,
+        subtotal_minor, discount_minor, vat_minor, total_minor,
+        COALESCE((
+          SELECT jsonb_agg(to_jsonb(item) ORDER BY product_id)
+          FROM (
+            SELECT product_id, product_name, quantity, reserved_quantity, backordered_quantity,
+              unit_price_minor, discount_minor, vat_minor, total_minor
+            FROM order_items WHERE order_id = orders.id
+          ) AS item
+        ), '[]'::jsonb) AS items
+      FROM orders JOIN customers ON customers.id = orders.customer_id
+      WHERE customers.email = $1 AND orders.id = $2
+    ) AS saved_order
+  `, [customerEmail, orderId])
+  if (!result) return undefined
+  const { order } = result
+  return {
+    ...order,
+    created_at: new Date(order.created_at).toISOString(),
+    payment_deadline: new Date(order.payment_deadline).toISOString(),
+  }
+}
