@@ -60,14 +60,28 @@ function ReadView<T>({ path, loading, children }: {
   return children(result.data)
 }
 
-function Quantity({ label, value, onChange, disabled }: {
+function Quantity({ label, productName, value, increaseLimit, onChange, disabled }: {
   label: string
+  productName: string
   value: string
+  increaseLimit: number
   onChange: (value: string) => void
   disabled?: boolean
 }) {
-  return <input aria-label={label} type="number" min="1" max={maxQuantity} step="1"
-    required value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} />
+  const quantity = Number(value)
+  const valid = validQuantity(value)
+
+  return (
+    <div className="quantity">
+      <button type="button" className="secondary" aria-label={`Decrease quantity for ${productName}`}
+        disabled={disabled || !valid || quantity <= 1} onClick={() => onChange(String(quantity - 1))}>−</button>
+      <input aria-label={label} type="number" inputMode="numeric" min="1" max={maxQuantity} step="1"
+        required value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} />
+      <button type="button" className="secondary" aria-label={`Increase quantity for ${productName}`}
+        disabled={disabled || (!valid && value !== '') || quantity >= increaseLimit}
+        onClick={() => onChange(String(quantity + 1))}>+</button>
+    </div>
+  )
 }
 
 function validQuantity(value: string) {
@@ -75,15 +89,17 @@ function validQuantity(value: string) {
   return Number.isInteger(quantity) && quantity > 0 && quantity <= maxQuantity
 }
 
-function ProductCard({ product, currency, add, disabled }: {
+function ProductCard({ product, currency, cartQuantity, add, disabled }: {
   product: Product
   currency: Currency
+  cartQuantity: string
   add: (quantity: number) => void
   disabled: boolean
 }) {
   const [quantity, setQuantity] = useState('1')
   const { available_quantity: available, allow_selling_when_out_of_stock: backorders } = product
   const canAdd = product.price_minor !== null && (available > 0 || backorders)
+  const increaseLimit = (backorders ? maxQuantity : available) - Number(cartQuantity)
   return (
     <article className="panel product">
       <h3>{product.name}</h3>
@@ -97,7 +113,8 @@ function ProductCard({ product, currency, add, disabled }: {
         event.preventDefault()
         if (canAdd && validQuantity(quantity)) add(Number(quantity))
       }}>
-        <Quantity label={`Quantity to add for ${product.name}`} value={quantity}
+        <Quantity label={`Quantity to add for ${product.name}`} productName={product.name} value={quantity}
+          increaseLimit={increaseLimit}
           onChange={setQuantity} disabled={disabled || !canAdd} />
         <button type="submit" disabled={disabled || !canAdd || !validQuantity(quantity)}>Add to cart</button>
       </form>
@@ -171,7 +188,8 @@ function Storefront({ catalog, cart, setCart, cartView, browse, coupon, setCoupo
         {products.length === 0 && <p className="panel">No products are available.</p>}
         <div className="products">
           {products.map((product) => <ProductCard key={product.id} product={product}
-            currency={currency} disabled={busy} add={(quantity) => addProduct(product, quantity)} />)}
+            currency={currency} cartQuantity={cart[product.id] ?? '0'}
+            disabled={busy} add={(quantity) => addProduct(product, quantity)} />)}
         </div>
       </section>
       <section className="panel cart" aria-labelledby="cart-heading">
@@ -187,6 +205,8 @@ function Storefront({ catalog, cart, setCart, cartView, browse, coupon, setCoupo
             <ul className="lines cart-lines">
               {lines.map(({ id, quantity, product }) => {
                 const name = product?.name ?? `Product #${id}`
+                const increaseLimit = product?.price_minor == null ? 0
+                  : product.allow_selling_when_out_of_stock ? maxQuantity : product.available_quantity
                 return <li key={id}>
                   <div className="item-heading">
                     <strong>{name}</strong>
@@ -194,7 +214,8 @@ function Storefront({ catalog, cart, setCart, cartView, browse, coupon, setCoupo
                   </div>
                   {product?.price_minor == null && <p>Unavailable in {currency}. Remove this item to check out.</p>}
                   <div className="row">
-                    <Quantity label={`Cart quantity for ${name}`} value={quantity} disabled={busy}
+                    <Quantity label={`Cart quantity for ${name}`} productName={name} value={quantity}
+                      increaseLimit={increaseLimit} disabled={busy}
                       onChange={(value) => { setCartError(''); setCart({ ...cart, [id]: value }) }} />
                     <button type="button" className="text-button" disabled={busy}
                       aria-label={`Remove ${name}`} onClick={(event) => {
@@ -509,9 +530,11 @@ function App() {
           </div>
           <div className="customer">
             <label htmlFor="customer-email">Demo customer</label>
-            <select id="customer-email" value={email} onChange={(event) => selectCustomer(event.target.value)} disabled={busy}>
-              {demoCustomers.map(({ email, label }) => <option key={email} value={email}>{label}</option>)}
-            </select>
+            <div className="select-control">
+              <select id="customer-email" value={email} onChange={(event) => selectCustomer(event.target.value)} disabled={busy}>
+                {demoCustomers.map(({ email, label }) => <option key={email} value={email}>{label}</option>)}
+              </select>
+            </div>
           </div>
         </div>
       </header>
