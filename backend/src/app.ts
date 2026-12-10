@@ -3,6 +3,7 @@ import { Pool } from 'pg'
 import { createOrder, maxQuantity, OrderError } from './orders/create.js'
 import { listOrders, readCatalog, readOrder } from './orders/read.js'
 import { attemptPayment } from './payments/attempt.js'
+import { refundOrder } from './payments/refund.js'
 import type { PaymentInput } from './payments/attempt.js'
 import type { OrderInput } from './orders/create.js'
 
@@ -104,6 +105,22 @@ export function buildApp(connectionString = process.env.DATABASE_URL) {
     if (Number(params.orderId) > maxQuantity) return reply.code(404).send({ message: 'Order not found.' })
     try {
       return await attemptPayment(pool, query.customerEmail, params.orderId, body)
+    } catch (error) {
+      if (!(error instanceof OrderError)) throw error
+      return reply.code(error.statusCode).send({ message: error.message })
+    }
+  })
+
+  app.post<{ Querystring: CustomerQuery; Params: OrderParams }>('/orders/:orderId/refunds', {
+    schema: {
+      querystring: { ...customerQuery, additionalProperties: false },
+      params: orderParams,
+    },
+  }, async ({ query, params, body }, reply) => {
+    if (Number(params.orderId) > maxQuantity) return reply.code(404).send({ message: 'Order not found.' })
+    if (body !== undefined) return reply.code(400).send({ message: 'Send the refund request without a body.' })
+    try {
+      return await refundOrder(pool, query.customerEmail, params.orderId)
     } catch (error) {
       if (!(error instanceof OrderError)) throw error
       return reply.code(error.statusCode).send({ message: error.message })

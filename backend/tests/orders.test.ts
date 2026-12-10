@@ -34,7 +34,7 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
   for (const file of ['migrations/001_initial_schema.sql', 'migrations/002_create_orders.sql',
     'migrations/003_snapshot_order_item_names.sql', 'migrations/004_create_payment_attempts.sql',
     'migrations/005_index_pending_payment_deadlines.sql',
-    'migrations/006_create_order_confirmation_jobs.sql', 'seed.sql']) {
+    'migrations/006_create_order_confirmation_jobs.sql', 'migrations/007_create_refunds.sql', 'seed.sql']) {
     await db.query(await readFile(new URL(`../db/${file}`, import.meta.url), 'utf8'))
   }
   const { rows: products } = await db.query<{ sku: string; id: number }>('SELECT sku, id FROM products')
@@ -624,5 +624,96 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
     const detail = await app.inject({ method: 'GET', url: `/orders/${exhausted.order_id}`, query: { customerEmail: finn } })
     assert.equal(detail.statusCode, 200, detail.body)
     assert.equal(detail.json().confirmation, null)
+  })
+
+  const refund = (orderId: number, customerEmail = finn) =>
+    app.inject({ method: 'POST', url: `/orders/${orderId}/refunds`, query: { customerEmail } })
+
+  await t.test('records the full refund and returns the same refund on repeat and reopen', async () => {
+    const path = `/orders/${finnOrderId}`
+    const read = () => app.inject({ method: 'GET', url: path, query: { customerEmail: finn } })
+    const before = await paymentState(finnOrderId)
+    const originalOrder = (await read()).json()
+    const originalJobs = await confirmationJobs(finnOrderId)
+    const attempts = () => db.query('SELECT * FROM payment_attempts WHERE order_id = $1 ORDER BY id', [finnOrderId])
+    const originalAttempts = (await attempts()).rows
+    const originalPayment = originalAttempts.find((attempt) => attempt.result === 'succeeded')
+    assert.ok(originalPayment)
+    assert.equal(originalOrder.refund, null)
+    assert.ok(originalOrder.confirmation)
+    assert.equal((await refund(finnOrderId, 'amelia.reed@example.com')).statusCode, 404)
+    const invalid = await app.inject({
+      method: 'POST', url: `${path}/refunds`, query: { customerEmail: finn }, payload: { amount_minor: 1 },
+    })
+    assert.equal(invalid.statusCode, 400, invalid.body)
+    assert.equal((await read()).json().refund, null)
+
+    const result = await refund(finnOrderId)
+    assert.equal(result.statusCode, 200, result.body)
+    const saved = result.json()
+    assert.equal(saved.order_id, finnOrderId)
+    assert.equal(saved.payment_attempt_id, originalPayment.id)
+    assert.equal(saved.amount_minor, originalOrder.total_minor)
+    assert.equal(saved.currency, originalOrder.currency)
+    assert.ok(saved.provider_reference)
+    assert.ok(Number.isFinite(Date.parse(saved.created_at)))
+
+    const { rows } = await db.query('SELECT * FROM refunds WHERE order_id = $1', [finnOrderId])
+    assert.deepEqual(rows, [{ ...saved, amount_minor: String(saved.amount_minor), created_at: new Date(saved.created_at) }])
+    const replay = await refund(finnOrderId)
+    assert.equal(replay.statusCode, 200, replay.body)
+    assert.deepEqual(replay.json(), saved)
+    assert.equal((await refund(finnOrderId, 'amelia.reed@example.com')).statusCode, 404)
+    assert.deepEqual((await read()).json(), {
+      ...originalOrder, status: 'refunded', payment_status: 'refunded', refund: saved,
+    })
+    assert.deepEqual(await paymentState(finnOrderId), { ...before, status: 'refunded', payment_status: 'refunded' })
+    assert.deepEqual((await attempts()).rows, originalAttempts)
+    assert.deepEqual(await confirmationJobs(finnOrderId), originalJobs)
+  })
+
+  await t.test('concurrent requests waiting on the same order return one stored refund', async () => {
+    const created = await post([{ productId: lamp, quantity: 1 }], undefined, finn)
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json()
+    const paid = await pay(id, 'refund-concurrency')
+    assert.equal(paid.statusCode, 200, paid.body)
+
+    const lock = await db.connect()
+    let responses: Promise<Awaited<ReturnType<typeof refund>>[]> | undefined
+    try {
+      await lock.query('BEGIN')
+      await lock.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [id])
+      responses = Promise.all([refund(id), refund(id)])
+      await waitForLocks(2)
+    } finally {
+      await lock.query('ROLLBACK')
+      lock.release()
+      await responses
+    }
+    assert.ok(responses)
+    const [first, second] = await responses
+    assert.equal(first.statusCode, 200, first.body)
+    assert.equal(second.statusCode, 200, second.body)
+    assert.deepEqual(first.json(), second.json())
+    const { rowCount } = await db.query('SELECT 1 FROM refunds WHERE order_id = $1', [id])
+    assert.equal(rowCount, 1)
+  })
+
+  await t.test('rejects unpaid and expired orders without recording a refund', async () => {
+    const created = await post([{ productId: lamp, quantity: 1 }], undefined, finn)
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json()
+    const unpaid = await paymentState(id)
+    assert.equal((await refund(id)).statusCode, 409)
+    assert.deepEqual(await paymentState(id), unpaid)
+
+    await setPaymentDeadline(id, '-1 minute')
+    await expireUnpaidOrders(db)
+    const expired = await paymentState(id)
+    assert.equal(expired.status, 'expired')
+    assert.equal((await refund(id)).statusCode, 409)
+    assert.deepEqual(await paymentState(id), expired)
+    assert.equal((await db.query('SELECT 1 FROM refunds WHERE order_id = $1', [id])).rowCount, 0)
   })
 })

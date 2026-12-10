@@ -18,7 +18,17 @@ export type OrderSummary = {
   total_minor: number
 }
 
+export type Refund = {
+  order_id: number
+  payment_attempt_id: number
+  amount_minor: number
+  currency: Currency
+  provider_reference: string
+  created_at: string
+}
+
 export type Order = OrderSummary & {
+  refund?: Refund | null
   confirmation?: { recipient: string; subject: string; message_body: string; delivered_at: string } | null
   payment_deadline: string
   coupon_code: string | null
@@ -72,4 +82,8 @@ export function payOrder(orderId: number, email: string, outcome: PaymentOutcome
       body: JSON.stringify({ outcome, idempotencyKey }),
     },
   )
+}
+
+export function requestFullRefund(orderId: number, email: string) {
+  return request<Refund>(customerPath(`/orders/${orderId}/refunds`, email), { method: 'POST' })
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ApiError, customerPath, payOrder, request } from './api'
+import { ApiError, customerPath, payOrder, request, requestFullRefund } from './api'
 import type { Catalog, Currency, Order, OrderSummary, PaymentOutcome, Product } from './api'
 import './styles.css'
 
@@ -188,11 +188,13 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [confirmRefund, setConfirmRefund] = useState(false)
   const submitting = useRef(false)
   const { currency } = order
   const deadline = Date.parse(order.payment_deadline)
   const [pastDeadline, setPastDeadline] = useState(() => Date.now() >= deadline)
   const awaitingPayment = order.status === 'pending_payment' && order.payment_status === 'pending'
+  const canRefund = order.status === 'paid' && order.payment_status === 'paid' && !order.refund
   const storageKey = `payment-attempt:${email}:${order.id}`
   const [pendingOutcome, setPendingOutcome] = useState<PaymentOutcome | null>(() =>
     (Object.keys(paymentLabels) as PaymentOutcome[]).find((outcome) =>
@@ -238,6 +240,31 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
       setBusy(false)
     }
   }
+  async function refund() {
+    if (submitting.current || !canRefund) return
+    submitting.current = true
+    setBusy(true)
+    setMessage('')
+    setError('')
+    try {
+      const refund = await requestFullRefund(order.id, email)
+      setOrder({ ...order, status: 'refunded', payment_status: 'refunded', refund })
+      setConfirmRefund(false)
+      setMessage('Full refund completed.')
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409) {
+        setError(`${failure.message} Reopen the order to check its current status.`)
+      } else if (failure instanceof ApiError && failure.status === 404) {
+        setError('Order unavailable. Check the selected customer and reopen the order.')
+      } else {
+        setError('Could not confirm the refund. Try again to check the result.')
+      }
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
+  }
+
   return (
     <section className="panel order">
       <h2>Order #{order.id}</h2>
@@ -257,7 +284,23 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
           ))}
         </div>
       )}
-      {busy && <p role="status">Processing payment…</p>}
+      {canRefund && (confirmRefund ? (
+        <div>
+          <p>Refund {money(order.total_minor, currency)} ({currency}) to the original payment?</p>
+          <div className="row">
+            <button disabled={busy} onClick={() => void refund()}>
+              {busy ? 'Processing refund…' : 'Confirm full refund'}
+            </button>
+            <button className="secondary" disabled={busy} onClick={() => {
+              setConfirmRefund(false)
+              setError('')
+            }}>Cancel</button>
+          </div>
+        </div>
+      ) : <button onClick={() => { setConfirmRefund(true); setMessage(''); setError('') }}>
+        Request full refund
+      </button>)}
+      {busy && awaitingPayment && <p role="status">Processing payment…</p>}
       {message && <p role="status">{message}</p>}
       {error && <p role="alert" className="error">{error}</p>}
       {awaitingPayment && pastDeadline && <p>The payment deadline has passed.</p>}
@@ -267,7 +310,7 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
           <div className="item-heading"><strong>{item.product_name}</strong><strong>{money(item.total_minor, currency)}</strong></div>
           <p>Quantity {item.quantity} · {money(item.unit_price_minor, currency)} each before VAT</p>
           <p>
-            {order.status === 'paid' ? `Stock used ${item.consumed_quantity}` : `Reserved ${item.reserved_quantity}`}
+            {(order.status === 'paid' || order.status === 'refunded') ? `Stock used ${item.consumed_quantity}` : `Reserved ${item.reserved_quantity}`}
             {' · '}Backordered {item.backordered_quantity}
           </p>
           <p>Discount {money(item.discount_minor, currency)} · VAT {money(item.vat_minor, currency)}</p>
@@ -279,6 +322,18 @@ function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: stri
         <div><dt>VAT ({order.vat_rate}%)</dt><dd>{money(order.vat_minor, currency)}</dd></div>
         <div><dt>Total</dt><dd>{money(order.total_minor, currency)}</dd></div>
       </dl>
+      {order.refund && (
+        <section>
+          <h3>Full refund</h3>
+          <dl>
+            <div><dt>Refunded amount</dt><dd>{money(order.refund.amount_minor, order.refund.currency)} ({order.refund.currency})</dd></div>
+            <div><dt>Refund reference</dt><dd>{order.refund.provider_reference}</dd></div>
+            <div><dt>Refunded on</dt><dd><time dateTime={order.refund.created_at}>
+              {dateTime.format(new Date(order.refund.created_at))}
+            </time></dd></div>
+          </dl>
+        </section>
+      )}
       {order.confirmation && (
         <section>
           <h3>Confirmation email</h3>

@@ -1,4 +1,6 @@
 import type { Pool } from 'pg'
+import { serializeRefund } from '../payments/refund.js'
+import type { Refund } from '../payments/refund.js'
 import type { Currency } from './pricing.js'
 
 export async function readCatalog(pool: Pool, customerEmail: string) {
@@ -26,6 +28,7 @@ type SavedOrderSummary = {
 }
 
 type SavedOrder = SavedOrderSummary & {
+  refund: Refund | null
   payment_deadline: string
   coupon_code: string | null
   vat_rate: number
@@ -79,6 +82,7 @@ export async function readOrder(pool: Pick<Pool, 'query'>, customerEmail: string
             FROM order_confirmation_jobs WHERE order_id = orders.id AND status = 'delivered'
           ) AS confirmation
         ) AS confirmation,
+        (SELECT to_jsonb(refunds) FROM refunds WHERE order_id = orders.id) AS refund,
         COALESCE((
           SELECT jsonb_agg(to_jsonb(item) ORDER BY product_id)
           FROM (
@@ -97,5 +101,6 @@ export async function readOrder(pool: Pick<Pool, 'query'>, customerEmail: string
     ...order,
     created_at: new Date(order.created_at).toISOString(),
     payment_deadline: new Date(order.payment_deadline).toISOString(),
+    refund: order.refund && serializeRefund(order.refund),
   }
 }
