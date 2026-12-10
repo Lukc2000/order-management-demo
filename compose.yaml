@@ -1,16 +1,25 @@
 services:
   api:
-    build:
+    image: order-management-demo-backend
+    build: &backend_build
       context: .
       dockerfile: backend/Dockerfile
     environment:
       HOST: "0.0.0.0"
-      DATABASE_URL: "postgresql://demo:demo@postgres:5432/order_management"
-    depends_on:
+      DATABASE_URL: &database_url "postgresql://demo:demo@postgres:5432/order_management"
+    depends_on: &database_dependency
       postgres:
         condition: service_healthy
     ports:
       - "127.0.0.1:3000:3000"
+
+  worker:
+    image: order-management-demo-backend
+    build: *backend_build
+    command: ["node", "backend/dist/worker.js"]
+    environment:
+      DATABASE_URL: *database_url
+    depends_on: *database_dependency
 
   frontend:
     build:

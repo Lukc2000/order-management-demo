@@ -5,6 +5,7 @@ import { setTimeout } from 'node:timers/promises'
 import test from 'node:test'
 import { Pool } from 'pg'
 import { buildApp } from '../src/app.js'
+import { expireUnpaidOrders } from '../src/orders/expire.js'
 
 const databaseUrl = process.env.TEST_DATABASE_URL
 
@@ -30,7 +31,8 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
 
   await admin.query(`CREATE SCHEMA ${schema}`)
   for (const file of ['migrations/001_initial_schema.sql', 'migrations/002_create_orders.sql',
-    'migrations/003_snapshot_order_item_names.sql', 'migrations/004_create_payment_attempts.sql', 'seed.sql']) {
+    'migrations/003_snapshot_order_item_names.sql', 'migrations/004_create_payment_attempts.sql',
+    'migrations/005_index_pending_payment_deadlines.sql', 'seed.sql']) {
     await db.query(await readFile(new URL(`../db/${file}`, import.meta.url), 'utf8'))
   }
   const { rows: products } = await db.query<{ sku: string; id: number }>('SELECT sku, id FROM products')
@@ -244,16 +246,16 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
     return state
   }
 
-  async function waitForPaymentLocks(count: number) {
+  async function waitForLocks(count: number, queryPattern = '%FOR UPDATE OF orders%') {
     const deadline = Date.now() + 5000
     while (true) {
       const { rows: [{ waiting }] } = await db.query<{ waiting: number }>(`
         SELECT count(*)::integer AS waiting FROM pg_stat_activity
         WHERE application_name = $1 AND cardinality(pg_blocking_pids(pid)) > 0
-          AND query LIKE '%FOR UPDATE OF orders%'
-      `, [schema])
+          AND query LIKE $2
+      `, [schema, queryPattern])
       if (waiting === count) return
-      assert.ok(Date.now() < deadline, 'Payment requests should wait on the order lock.')
+      assert.ok(Date.now() < deadline, 'Expected PostgreSQL queries to wait on a lock.')
       await setTimeout(20)
     }
   }
@@ -325,7 +327,7 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
       await lock.query('BEGIN')
       await lock.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [ameliaOrderId])
       response = pay(ameliaOrderId, 'success', 'succeeded', 'amelia.reed@example.com')
-      await waitForPaymentLocks(1)
+      await waitForLocks(1)
       await lock.query(`
         UPDATE orders SET created_at = statement_timestamp() - interval '10 minutes',
           payment_deadline = statement_timestamp() WHERE id = $1
@@ -356,7 +358,7 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
       await lock.query('BEGIN')
       await lock.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [id])
       responses = Promise.all([pay(id, 'success'), pay(id, 'other-success')])
-      await waitForPaymentLocks(2)
+      await waitForLocks(2)
     } finally {
       await lock.query('ROLLBACK')
       lock.release()
@@ -372,4 +374,141 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
     assert.equal((await db.query('SELECT * FROM payment_attempts WHERE order_id = $1', [id])).rowCount, 1)
   })
 
+  async function setPaymentDeadline(orderId: number, offset: string) {
+    await db.query(`
+      UPDATE orders SET created_at = statement_timestamp() + $2::interval - interval '10 minutes',
+        payment_deadline = statement_timestamp() + $2::interval WHERE id = $1
+    `, [orderId, offset])
+  }
+
+  await t.test('expires overdue unpaid orders in bounded polls and makes released stock available', async () => {
+    await db.query('UPDATE products SET stock_quantity = 1 WHERE id = $1', [lamp])
+    const paidBefore = await paymentState(finnOrderId)
+    const overdueBefore = await paymentState(ameliaOrderId)
+    const created = await post([{ productId: lamp, quantity: 2 }], undefined, finn)
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json()
+    const before = await paymentState(id)
+    assert.equal(before.items[0].reserved_quantity, 1)
+    assert.equal(before.items[0].backordered_quantity, 1)
+
+    assert.equal(await expireUnpaidOrders(db, 1), 1)
+    assert.deepEqual(await paymentState(ameliaOrderId), {
+      ...overdueBefore,
+      status: 'expired',
+      payment_status: 'expired',
+      abandoned_orders_count: overdueBefore.abandoned_orders_count + 1,
+      items: overdueBefore.items.map((item: object) => ({ ...item, reserved_quantity: 0 })),
+    })
+    assert.equal(await expireUnpaidOrders(db), 0)
+    assert.deepEqual(await paymentState(finnOrderId), paidBefore)
+    assert.deepEqual(await paymentState(id), before)
+
+    const decline = await pay(id, 'decline', 'declined')
+    assert.equal(decline.statusCode, 200, decline.body)
+    await setPaymentDeadline(id, '-1 minute')
+    const overdue = await paymentState(id)
+    const results = await Promise.all([expireUnpaidOrders(db), expireUnpaidOrders(db)])
+    assert.equal(results[0] + results[1], 1)
+    assert.equal(await expireUnpaidOrders(db), 0)
+    assert.deepEqual(await paymentState(id), {
+      ...overdue,
+      status: 'expired',
+      payment_status: 'expired',
+      abandoned_orders_count: overdue.abandoned_orders_count + 1,
+      items: [{ ...overdue.items[0], reserved_quantity: 0 }],
+    })
+
+    const replay = await pay(id, 'decline', 'declined')
+    assert.equal(replay.statusCode, 200, replay.body)
+    assert.deepEqual(replay.json().attempt, decline.json().attempt)
+    assert.equal(replay.json().order.status, 'expired')
+    assert.equal((await pay(id, 'new-payment')).statusCode, 409)
+
+    const list = await app.inject({ method: 'GET', url: '/orders', query: { customerEmail: finn } })
+    assert.equal(list.statusCode, 200, list.body)
+    const summary = list.json().orders.find((order: { id: number }) => order.id === id)
+    assert.equal(summary.status, 'expired')
+    assert.equal(summary.payment_status, 'expired')
+    const detail = await app.inject({ method: 'GET', url: `/orders/${id}`, query: { customerEmail: finn } })
+    assert.equal(detail.statusCode, 200, detail.body)
+    assert.deepEqual(detail.json(), replay.json().order)
+
+    const replacement = await post([{ productId: lamp, quantity: 1 }], undefined, finn)
+    assert.equal(replacement.statusCode, 201, replacement.body)
+    assert.equal(replacement.json().items[0].reserved_quantity, 1)
+  })
+
+  await t.test('a payment waiting on expiry fails after expiry commits', async () => {
+    await db.query('UPDATE products SET stock_quantity = 2 WHERE id = $1', [lamp])
+    const created = await post([{ productId: lamp, quantity: 1 }], undefined, finn)
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json()
+    await setPaymentDeadline(id, '-1 minute')
+    const before = await paymentState(id)
+
+    const lock = await db.connect()
+    let expiry: ReturnType<typeof expireUnpaidOrders> | undefined
+    let payment: ReturnType<typeof pay> | undefined
+    try {
+      await lock.query('BEGIN')
+      await lock.query('SELECT id FROM customers WHERE email = $1 FOR NO KEY UPDATE', [finn])
+      expiry = expireUnpaidOrders(db)
+      await waitForLocks(1, '%UPDATE customers SET abandoned_orders_count%')
+      payment = pay(id, 'competing-payment')
+      await waitForLocks(1)
+      assert.equal(await expireUnpaidOrders(db), 0)
+    } finally {
+      await lock.query('ROLLBACK')
+      lock.release()
+      await Promise.all([expiry, payment])
+    }
+    assert.equal(await expiry, 1)
+    assert.equal((await payment)?.statusCode, 409)
+    assert.equal((await db.query('SELECT * FROM payment_attempts WHERE order_id = $1', [id])).rowCount, 0)
+    assert.deepEqual(await paymentState(id), {
+      ...before,
+      status: 'expired',
+      payment_status: 'expired',
+      abandoned_orders_count: before.abandoned_orders_count + 1,
+      items: [{ ...before.items[0], reserved_quantity: 0 }],
+    })
+  })
+
+  await t.test('expiry skips an overdue order locked by a payment that commits first', async () => {
+    await db.query('UPDATE products SET stock_quantity = 2 WHERE id = $1', [lamp])
+    const created = await post([{ productId: lamp, quantity: 1 }], undefined, finn)
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json()
+    const before = await paymentState(id)
+    const lock = await db.connect()
+    let payment: ReturnType<typeof pay> | undefined
+    try {
+      await lock.query('BEGIN')
+      await lock.query('SELECT id FROM products WHERE id = $1 FOR UPDATE', [lamp])
+      await setPaymentDeadline(id, '4 seconds')
+      payment = pay(id, 'competing-payment')
+      await waitForLocks(1, '%FROM products%FOR UPDATE%')
+      await db.query(`
+        SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM payment_deadline - clock_timestamp())))
+        FROM orders WHERE id = $1
+      `, [id])
+      assert.equal(await expireUnpaidOrders(db), 0)
+    } finally {
+      await lock.query('ROLLBACK')
+      lock.release()
+      await payment
+    }
+    assert.equal((await payment)?.statusCode, 200)
+    const paid = await paymentState(id)
+    assert.equal(paid.status, 'paid')
+    assert.equal(paid.payment_status, 'paid')
+    assert.equal(paid.abandoned_orders_count, before.abandoned_orders_count)
+    assert.equal(paid.completed_orders_count, before.completed_orders_count + 1)
+    assert.equal(paid.items[0].stock_quantity, 1)
+    assert.equal(paid.items[0].reserved_quantity, 0)
+    assert.equal(paid.items[0].consumed_quantity, 1)
+    assert.equal(await expireUnpaidOrders(db), 0)
+    assert.deepEqual(await paymentState(id), paid)
+  })
 })
