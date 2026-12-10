@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-type PaymentOutcome = 'succeeded' | 'declined'
+export type PaymentOutcome = 'succeeded' | 'declined'
 
 export function simulatePayment(outcome: PaymentOutcome) {
   if (outcome === 'declined') {

@@ -121,6 +121,7 @@ export async function createOrder(pool: Pool, input: OrderInput) {
         product_name: product.name,
         quantity,
         reserved_quantity: reservedQuantity,
+        consumed_quantity: 0,
         backordered_quantity: quantity - reservedQuantity,
         subtotal_minor: minorUnits(price.subtotal_minor),
         discount_minor: minorUnits(price.discount_minor),

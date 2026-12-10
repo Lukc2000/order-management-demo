@@ -30,6 +30,7 @@ export type Order = OrderSummary & {
     product_name: string
     quantity: number
     reserved_quantity: number
+    consumed_quantity: number
     backordered_quantity: number
     unit_price_minor: number
     discount_minor: number
@@ -57,4 +58,17 @@ export async function request<T>(path: string, options?: RequestInit): Promise<T
 
 export function customerPath(path: string, email: string) {
   return `${path}?${new URLSearchParams({ customerEmail: email })}`
+}
+
+export type PaymentOutcome = 'succeeded' | 'declined'
+
+export function payOrder(orderId: number, email: string, outcome: PaymentOutcome, idempotencyKey: string) {
+  return request<{ attempt: { result: PaymentOutcome }; order: Order }>(
+    customerPath(`/orders/${orderId}/payment-attempts`, email),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ outcome, idempotencyKey }),
+    },
+  )
 }

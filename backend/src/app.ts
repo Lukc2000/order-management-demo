@@ -2,6 +2,8 @@ import Fastify from 'fastify'
 import { Pool } from 'pg'
 import { createOrder, maxQuantity, OrderError } from './orders/create.js'
 import { listOrders, readCatalog, readOrder } from './orders/read.js'
+import { attemptPayment } from './payments/attempt.js'
+import type { PaymentInput } from './payments/attempt.js'
 import type { OrderInput } from './orders/create.js'
 
 export function buildApp(connectionString = process.env.DATABASE_URL) {
@@ -36,15 +38,15 @@ export function buildApp(connectionString = process.env.DATABASE_URL) {
     return orders ?? reply.code(404).send({ message: 'Customer not found.' })
   })
 
-  app.get<{ Querystring: CustomerQuery; Params: { orderId: string } }>('/orders/:orderId', {
-    schema: {
-      querystring: customerQuery,
-      params: {
-        type: 'object',
-        required: ['orderId'],
-        properties: { orderId: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } },
-      },
-    },
+  const orderParams = {
+    type: 'object',
+    required: ['orderId'],
+    properties: { orderId: { type: 'string', pattern: '^[1-9][0-9]{0,9}$' } },
+  }
+  type OrderParams = { orderId: string }
+
+  app.get<{ Querystring: CustomerQuery; Params: OrderParams }>('/orders/:orderId', {
+    schema: { querystring: customerQuery, params: orderParams },
   }, async ({ query, params }, reply) => {
     const order = Number(params.orderId) <= maxQuantity
       ? await readOrder(pool, query.customerEmail, params.orderId)
@@ -81,6 +83,30 @@ export function buildApp(connectionString = process.env.DATABASE_URL) {
     } catch (error) {
       if (!(error instanceof OrderError)) throw error
       return reply.code(error.statusCode).send({ message: error.message, ...error.details })
+    }
+  })
+
+  app.post<{ Querystring: CustomerQuery; Params: OrderParams; Body: PaymentInput }>('/orders/:orderId/payment-attempts', {
+    schema: {
+      querystring: customerQuery,
+      params: orderParams,
+      body: {
+        type: 'object',
+        required: ['idempotencyKey', 'outcome'],
+        additionalProperties: false,
+        properties: {
+          idempotencyKey: { type: 'string', minLength: 1, maxLength: 255, pattern: '\\S' },
+          outcome: { type: 'string', enum: ['succeeded', 'declined'] },
+        },
+      },
+    },
+  }, async ({ query, params, body }, reply) => {
+    if (Number(params.orderId) > maxQuantity) return reply.code(404).send({ message: 'Order not found.' })
+    try {
+      return await attemptPayment(pool, query.customerEmail, params.orderId, body)
+    } catch (error) {
+      if (!(error instanceof OrderError)) throw error
+      return reply.code(error.statusCode).send({ message: error.message })
     }
   })
 

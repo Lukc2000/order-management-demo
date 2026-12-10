@@ -47,7 +47,7 @@ export async function listOrders(pool: Pool, customerEmail: string) {
   }
 }
 
-export async function readOrder(pool: Pool, customerEmail: string, orderId: string) {
+export async function readOrder(pool: Pick<Pool, 'query'>, customerEmail: string, orderId: string) {
   const { rows: [result] } = await pool.query<{ order: SavedOrder }>(`
     SELECT to_jsonb(saved_order) AS order FROM (
       SELECT orders.id, orders.created_at, orders.status, orders.payment_status,
@@ -56,7 +56,7 @@ export async function readOrder(pool: Pool, customerEmail: string, orderId: stri
         COALESCE((
           SELECT jsonb_agg(to_jsonb(item) ORDER BY product_id)
           FROM (
-            SELECT product_id, product_name, quantity, reserved_quantity, backordered_quantity,
+            SELECT product_id, product_name, quantity, reserved_quantity, consumed_quantity, backordered_quantity,
               unit_price_minor, discount_minor, vat_minor, total_minor
             FROM order_items WHERE order_id = orders.id
           ) AS item

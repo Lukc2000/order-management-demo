@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ApiError, customerPath, request } from './api'
-import type { Catalog, Currency, Order, OrderSummary, Product } from './api'
+import { ApiError, customerPath, payOrder, request } from './api'
+import type { Catalog, Currency, Order, OrderSummary, PaymentOutcome, Product } from './api'
 import './styles.css'
 
 const demoEmails = ['amelia.reed@example.com', 'finn.doyle@example.com']
@@ -178,8 +178,66 @@ function Storefront({ catalog, cart, setCart, busy, error, checkout }: {
   )
 }
 
-function OrderDetail({ order }: { order: Order }) {
+const paymentLabels: Record<PaymentOutcome, string> = {
+  succeeded: 'Simulate successful payment',
+  declined: 'Simulate declined payment',
+}
+
+function OrderDetail({ initialOrder, email }: { initialOrder: Order; email: string }) {
+  const [order, setOrder] = useState(initialOrder)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const submitting = useRef(false)
   const { currency } = order
+  const deadline = Date.parse(order.payment_deadline)
+  const [pastDeadline, setPastDeadline] = useState(() => Date.now() >= deadline)
+  const awaitingPayment = order.status === 'pending_payment' && order.payment_status === 'pending'
+  const storageKey = `payment-attempt:${email}:${order.id}`
+  const [pendingOutcome, setPendingOutcome] = useState<PaymentOutcome | null>(() =>
+    (Object.keys(paymentLabels) as PaymentOutcome[]).find((outcome) =>
+      sessionStorage.getItem(`${storageKey}:${outcome}`),
+    ) ?? null,
+  )
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPastDeadline(true), Math.max(0, deadline - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [deadline])
+
+  async function pay(outcome: PaymentOutcome) {
+    if (submitting.current || !awaitingPayment || Date.now() >= deadline) return
+    const attemptKey = `${storageKey}:${outcome}`
+    const idempotencyKey = sessionStorage.getItem(attemptKey) ?? crypto.randomUUID()
+    sessionStorage.setItem(attemptKey, idempotencyKey)
+    submitting.current = true
+    setBusy(true)
+    setPendingOutcome(outcome)
+    setMessage('')
+    setError('')
+    try {
+      const result = await payOrder(order.id, email, outcome, idempotencyKey)
+      sessionStorage.removeItem(attemptKey)
+      setPendingOutcome(null)
+      setOrder(result.order)
+      setMessage(result.attempt.result === 'succeeded' ? 'Payment succeeded.' : 'Payment declined.')
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status < 500 && failure.status !== 408) {
+        sessionStorage.removeItem(attemptKey)
+        setPendingOutcome(null)
+        setError(failure.message)
+        if (failure.status === 409) {
+          const updated = await request<Order>(customerPath(`/orders/${order.id}`, email)).catch(() => undefined)
+          if (updated) setOrder(updated)
+        }
+      } else {
+        setError('The payment outcome is unknown. Retry the same action to check the result.')
+      }
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
+  }
   return (
     <section className="panel order">
       <h2>Order #{order.id}</h2>
@@ -188,13 +246,30 @@ function OrderDetail({ order }: { order: Order }) {
         <div><dt>Payment status</dt><dd>{statusLabel(order.payment_status)}</dd></div>
         <div><dt>Payment deadline</dt><dd><time dateTime={order.payment_deadline}>{dateTime.format(new Date(order.payment_deadline))}</time></dd></div>
       </dl>
+      {awaitingPayment && !pastDeadline && (
+        <div className="row">
+          {(Object.keys(paymentLabels) as PaymentOutcome[]).map((outcome) => (
+            <button key={outcome} className={outcome === 'declined' ? 'secondary' : undefined}
+              disabled={busy || (pendingOutcome !== null && pendingOutcome !== outcome)}
+              onClick={() => void pay(outcome)}>
+              {pendingOutcome === outcome && !busy ? `Retry: ${paymentLabels[outcome]}` : paymentLabels[outcome]}
+            </button>
+          ))}
+        </div>
+      )}
+      {busy && <p role="status">Processing payment…</p>}
+      {message && <p role="status">{message}</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {awaitingPayment && pastDeadline && <p>The payment deadline has passed.</p>}
       <h3>Items</h3>
       <ul className="lines">
         {order.items.map((item) => <li key={item.product_id}>
           <div className="item-heading"><strong>{item.product_name}</strong><strong>{money(item.total_minor, currency)}</strong></div>
           <p>Quantity {item.quantity} · {money(item.unit_price_minor, currency)} each before VAT</p>
-          {(item.reserved_quantity > 0 || item.backordered_quantity > 0) &&
-            <p>Reserved {item.reserved_quantity} · Backordered {item.backordered_quantity}</p>}
+          <p>
+            {order.status === 'paid' ? `Stock used ${item.consumed_quantity}` : `Reserved ${item.reserved_quantity}`}
+            {' · '}Backordered {item.backordered_quantity}
+          </p>
           <p>Discount {money(item.discount_minor, currency)} · VAT {money(item.vat_minor, currency)}</p>
         </li>)}
       </ul>
@@ -314,10 +389,10 @@ function App() {
           </ReadView>
         </section>
       )}
-      {view.name === 'detail' && (view.saved ? <OrderDetail order={view.saved} /> : (
+      {view.name === 'detail' && (view.saved ? <OrderDetail key={view.id} initialOrder={view.saved} email={email} /> : (
         <ReadView<Order> key={`order-${email}-${view.id}`}
           path={customerPath(`/orders/${view.id}`, email)} loading="Loading order…">
-          {(order) => <OrderDetail order={order} />}
+          {(order) => <OrderDetail initialOrder={order} email={email} />}
         </ReadView>
       ))}
     </main>

@@ -30,7 +30,7 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
 
   await admin.query(`CREATE SCHEMA ${schema}`)
   for (const file of ['migrations/001_initial_schema.sql', 'migrations/002_create_orders.sql',
-    'migrations/003_snapshot_order_item_names.sql', 'seed.sql']) {
+    'migrations/003_snapshot_order_item_names.sql', 'migrations/004_create_payment_attempts.sql', 'seed.sql']) {
     await db.query(await readFile(new URL(`../db/${file}`, import.meta.url), 'utf8'))
   }
   const { rows: products } = await db.query<{ sku: string; id: number }>('SELECT sku, id FROM products')
@@ -160,6 +160,7 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
       product_name: 'Oak Writing Desk',
       quantity: 1,
       reserved_quantity: 1,
+      consumed_quantity: 0,
       backordered_quantity: 0,
       unit_price_minor: 14900,
       discount_minor: 1490,
@@ -223,4 +224,152 @@ test('order routes in PostgreSQL', { skip: databaseUrl ? false : 'Set TEST_DATAB
     `, [ties])
     assert.deepEqual(reservation, { items: 1, reserved: 1 })
   })
+  const finn = 'finn.doyle@example.com'
+  const pay = (orderId: number, idempotencyKey: string, outcome = 'succeeded', customerEmail = finn) =>
+    app.inject({
+      method: 'POST', url: `/orders/${orderId}/payment-attempts`, query: { customerEmail },
+      payload: { idempotencyKey, outcome },
+    })
+
+  async function paymentState(orderId: number) {
+    const { rows: [state] } = await db.query(`
+      SELECT orders.status, payment_status, payment_deadline,
+        completed_orders_count, abandoned_orders_count,
+        (SELECT jsonb_agg(to_jsonb(item) ORDER BY product_id) FROM (
+          SELECT order_items.*, stock_quantity
+          FROM order_items JOIN products ON products.id = product_id WHERE order_id = orders.id
+        ) AS item) AS items
+      FROM orders JOIN customers ON customer_id = customers.id WHERE orders.id = $1
+    `, [orderId])
+    return state
+  }
+
+  async function waitForPaymentLocks(count: number) {
+    const deadline = Date.now() + 5000
+    while (true) {
+      const { rows: [{ waiting }] } = await db.query<{ waiting: number }>(`
+        SELECT count(*)::integer AS waiting FROM pg_stat_activity
+        WHERE application_name = $1 AND cardinality(pg_blocking_pids(pid)) > 0
+          AND query LIKE '%FOR UPDATE OF orders%'
+      `, [schema])
+      if (waiting === count) return
+      assert.ok(Date.now() < deadline, 'Payment requests should wait on the order lock.')
+      await setTimeout(20)
+    }
+  }
+
+  await t.test('scopes payment to the customer and validates simulation outcomes', async () => {
+    const foreign = await pay(finnOrderId, 'decline', 'declined', 'amelia.reed@example.com')
+    const missing = await pay(2147483647, 'decline')
+    assert.equal(foreign.statusCode, 404)
+    assert.equal(missing.statusCode, 404)
+    assert.deepEqual(foreign.json(), missing.json())
+    assert.equal((await pay(finnOrderId, 'invalid', 'refunded')).statusCode, 400)
+    assert.equal((await db.query('SELECT * FROM payment_attempts')).rowCount, 0)
+  })
+
+  await t.test('saves a decline, retries successfully, and replays stored attempts after payment and deadline', async () => {
+    const before = await paymentState(finnOrderId)
+    const declined = await pay(finnOrderId, 'decline', 'declined')
+    assert.equal(declined.statusCode, 200, declined.body)
+    const decline = declined.json().attempt
+    assert.equal(decline.result, 'declined')
+    assert.equal(decline.provider_reference, null)
+    assert.deepEqual(await paymentState(finnOrderId), before)
+
+    const succeeded = await pay(finnOrderId, 'success')
+    assert.equal(succeeded.statusCode, 200, succeeded.body)
+    const { attempt, order } = succeeded.json()
+    assert.equal(attempt.result, 'succeeded')
+    assert.ok(attempt.provider_reference)
+    assert.equal(order.status, 'paid')
+    assert.equal(order.payment_status, 'paid')
+    assert.equal(order.payment_deadline, declined.json().order.payment_deadline)
+    assert.deepEqual(await paymentState(finnOrderId), {
+      ...before,
+      status: 'paid',
+      payment_status: 'paid',
+      completed_orders_count: before.completed_orders_count + 1,
+      items: before.items.map((item: { reserved_quantity: number; stock_quantity: number }) => ({
+        ...item,
+        reserved_quantity: 0,
+        consumed_quantity: item.reserved_quantity,
+        stock_quantity: item.stock_quantity - item.reserved_quantity,
+      })),
+    })
+
+    await db.query(`
+      UPDATE orders SET created_at = statement_timestamp() - interval '11 minutes',
+        payment_deadline = statement_timestamp() - interval '1 minute' WHERE id = $1
+    `, [finnOrderId])
+    const paidState = await paymentState(finnOrderId)
+    const successReplay = await pay(finnOrderId, 'success')
+    const declineReplay = await pay(finnOrderId, 'decline', 'declined')
+    assert.equal(successReplay.statusCode, 200, successReplay.body)
+    assert.deepEqual(successReplay.json().attempt, attempt)
+    assert.equal(declineReplay.statusCode, 200, declineReplay.body)
+    assert.deepEqual(declineReplay.json().attempt, decline)
+    assert.equal(declineReplay.json().order.status, 'paid')
+    const conflict = await pay(finnOrderId, 'decline')
+    assert.equal(conflict.statusCode, 409, conflict.body)
+    assert.match(conflict.json().message, /different outcome/)
+    assert.equal((await pay(finnOrderId, 'another-success')).statusCode, 409)
+    assert.equal((await db.query('SELECT * FROM payment_attempts WHERE order_id = $1', [finnOrderId])).rowCount, 2)
+    assert.deepEqual(await paymentState(finnOrderId), paidState)
+  })
+
+  await t.test('checks the deadline after waiting on the order lock', async () => {
+    const lock = await db.connect()
+    let response: ReturnType<typeof pay>
+    try {
+      await lock.query('BEGIN')
+      await lock.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [ameliaOrderId])
+      response = pay(ameliaOrderId, 'success', 'succeeded', 'amelia.reed@example.com')
+      await waitForPaymentLocks(1)
+      await lock.query(`
+        UPDATE orders SET created_at = statement_timestamp() - interval '10 minutes',
+          payment_deadline = statement_timestamp() WHERE id = $1
+      `, [ameliaOrderId])
+      await lock.query('COMMIT')
+    } finally {
+      await lock.query('ROLLBACK')
+      lock.release()
+    }
+    const blocked = await response
+    assert.equal(blocked.statusCode, 409, blocked.body)
+    assert.match(blocked.json().message, /deadline has passed/)
+    assert.equal((await pay(ameliaOrderId, 'decline', 'declined', 'amelia.reed@example.com')).statusCode, 409)
+    assert.equal((await db.query('SELECT * FROM payment_attempts WHERE order_id = $1', [ameliaOrderId])).rowCount, 0)
+    assert.equal((await paymentState(ameliaOrderId)).status, 'pending_payment')
+  })
+
+  await t.test('concurrent successes with different keys consume stock and increment the counter once', async () => {
+    await db.query('UPDATE products SET stock_quantity = 3 WHERE id = $1', [lamp])
+    const created = await post([{ productId: lamp, quantity: 5 }], undefined, finn)
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json()
+    const before = await paymentState(id)
+    assert.equal(before.items[0].reserved_quantity, 3)
+    const lock = await db.connect()
+    let responses: Promise<Awaited<ReturnType<typeof pay>>[]>
+    try {
+      await lock.query('BEGIN')
+      await lock.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [id])
+      responses = Promise.all([pay(id, 'success'), pay(id, 'other-success')])
+      await waitForPaymentLocks(2)
+    } finally {
+      await lock.query('ROLLBACK')
+      lock.release()
+    }
+    const results = await responses
+    assert.deepEqual(results.map(({ statusCode }) => statusCode).sort(), [200, 409])
+    const after = await paymentState(id)
+    assert.equal(after.status, 'paid')
+    assert.equal(after.completed_orders_count, before.completed_orders_count + 1)
+    assert.deepEqual(after.items, [{
+      ...before.items[0], stock_quantity: 0, reserved_quantity: 0, consumed_quantity: 3, backordered_quantity: 2,
+    }])
+    assert.equal((await db.query('SELECT * FROM payment_attempts WHERE order_id = $1', [id])).rowCount, 1)
+  })
+
 })
